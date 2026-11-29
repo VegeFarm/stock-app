@@ -4,11 +4,7 @@ import io
 import re
 from typing import Dict, Iterable, List, Optional
 
-from docx import Document
-from docx.enum.section import WD_SECTION
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
-from docx.shared import Mm, Pt, RGBColor
+
 
 
 # 재배송 상품명은 사용자가 입력한 표현을 그대로 유지합니다.
@@ -458,6 +454,9 @@ def parse_reship_text(raw_text: str, mapping_rules: Optional[Iterable[Dict]] = N
 
 
 def _set_run_font(run, font_name: str = "맑은 고딕", font_size: int = 14) -> None:
+    from docx.shared import Pt
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
     run.font.name = font_name
     run.font.size = Pt(font_size)
     rpr = run._element.get_or_add_rPr()
@@ -477,6 +476,8 @@ def _disable_word_auto_spacing(paragraph) -> None:
     - autoSpaceDN: 숫자(Digit) ↔ 동아시아 문자 간 자동 간격 해제
     - autoSpaceDE: 영문(Latin) ↔ 동아시아 문자 간 자동 간격 해제
     """
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
     ppr = paragraph._p.get_or_add_pPr()
     for tag in ("w:autoSpaceDN", "w:autoSpaceDE"):
         el = ppr.find(qn(tag))
@@ -488,6 +489,8 @@ def _disable_word_auto_spacing(paragraph) -> None:
 
 def _disable_style_auto_spacing(style) -> None:
     """Word 스타일에도 숫자/영문 ↔ 한글 자동 간격 해제를 등록합니다."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
     style_el = style._element
     ppr = style_el.find(qn("w:pPr"))
     if ppr is None:
@@ -558,6 +561,10 @@ def build_reship_docx(entries: List[Dict[str, str]]) -> bytes:
     - 송장수량이 2 이상이면 이름 왼쪽에 (2), (3) 형태로 표시
       (상품 문구는 한 번만 표시하며 별도의 수량 설명문은 넣지 않음)
     """
+    from docx import Document
+    from docx.shared import Mm, Pt, RGBColor
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
     doc = Document()
     section = doc.sections[0]
     section.top_margin = Mm(12.7)

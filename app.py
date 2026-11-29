@@ -19,17 +19,6 @@ import openpyxl
 from openpyxl.styles import Font
 import requests
 
-# Google Drive upload (optional)
-try:
-    from google.oauth2 import service_account
-    from googleapiclient.discovery import build as google_build
-    from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
-except Exception:
-    service_account = None
-    google_build = None
-    MediaIoBaseUpload = None
-    MediaIoBaseDownload = None
-
 # -------------------- Optional deps --------------------
 # Excel decrypt (SmartStore password 0000)
 try:
@@ -37,31 +26,21 @@ try:
 except ModuleNotFoundError:
     msoffcrypto = None
 
-# PDF screenshot render (PyMuPDF)
-try:
-    import fitz  # PyMuPDF (pymupdf)
-except Exception:
-    fitz = None
-
-# Pillow (merge PNG pages -> one PNG)
-try:
-    from PIL import Image
-except Exception:
-    Image = None
-
-# PDF text extract libs
-try:
-    import pdfplumber
-except Exception:
-    pdfplumber = None
-
-try:
-    from pypdf import PdfReader
-except Exception:
+# PDF/image libraries are loaded only when a screenshot is requested.
+def _load_fitz():
     try:
-        from PyPDF2 import PdfReader  # fallback
+        import fitz
+        return fitz
     except Exception:
-        PdfReader = None
+        return None
+
+
+def _load_image():
+    try:
+        from PIL import Image
+        return Image
+    except Exception:
+        return None
 
 # ReportLab (PDFs)
 
@@ -111,11 +90,8 @@ from config import (
     pdfmetrics,
     canvas,
 )
-from drive_utils import save_excel_upload_to_drive_once
-from sales import render_sales_calc_page
-from invoice import render_invoice_register_page
-from stock import render_bulk_stock_page
-from reship import parse_reship_text
+from memory_diag import measured
+from png_stream import render_joined_png
 
 
 # -------------------- Atomic write helpers --------------------
@@ -983,6 +959,7 @@ def sidebar_expression_rules():
 
 
 # -------------------- Excel decrypt / read --------------------
+@measured("decrypt_excel")
 def decrypt_excel(uploaded_bytes: bytes, password: str = EXCEL_PASSWORD) -> io.BytesIO:
     if msoffcrypto is None:
         raise ModuleNotFoundError("msoffcrypto not installed")
@@ -1139,6 +1116,7 @@ def _guess_header_row(preview: pd.DataFrame, scan_limit: int = 40) -> Tuple[Opti
     return best_i, max(best_score, 0)
 
 
+@measured("smart_read_orders_excel")
 def smart_read_orders_excel(excel_bytes: bytes, min_score: int = 4) -> Tuple[pd.DataFrame, Dict]:
     """
     스마트스토어/일괄발송 엑셀처럼 상단에 안내문이 있는 경우,
@@ -1147,64 +1125,59 @@ def smart_read_orders_excel(excel_bytes: bytes, min_score: int = 4) -> Tuple[pd.
     if not excel_bytes:
         raise ValueError("empty excel bytes")
 
-    def _read(sheet, header, nrows=None):
-        bio = io.BytesIO(excel_bytes)
-        bio.seek(0)
-        return pd.read_excel(bio, sheet_name=sheet, header=header, nrows=nrows, engine="openpyxl")
+    with io.BytesIO(excel_bytes) as bio, pd.ExcelFile(bio, engine="openpyxl") as xls:
+        def _read(sheet, header, nrows=None):
+            return xls.parse(sheet_name=sheet, header=header, nrows=nrows)
 
-    bio0 = io.BytesIO(excel_bytes)
-    bio0.seek(0)
-    xls = pd.ExcelFile(bio0, engine="openpyxl")
+        best_fallback = None  # (df, meta)
 
-    best_fallback = None  # (df, meta)
-
-    for sheet in xls.sheet_names:
-        # 1) 일반 header=0 시도
-        try:
-            df0 = _read(sheet, header=0)
-            df0 = df0.dropna(how="all")
-            missing0 = _missing_required_cols(df0)
-            if not missing0:
-                return df0, {"sheet": sheet, "header_row": 0, "method": "header=0"}
-            if best_fallback is None:
-                best_fallback = (df0, {"sheet": sheet, "header_row": 0, "method": "header=0", "missing": missing0})
-        except Exception:
-            pass
-
-        # 2) header 행 추정
-        try:
-            preview = _read(sheet, header=None, nrows=60)
-            header_row, score = _guess_header_row(preview, scan_limit=40)
-
-            if header_row is None or score < min_score:
-                continue
-
-            df = _read(sheet, header=int(header_row))
-            df = df.dropna(how="all")
-
-            # 빈 컬럼 제거(Unnamed: n)
+        for sheet in xls.sheet_names:
+            # 1) 일반 header=0 시도
             try:
-                df = df.loc[:, ~df.columns.astype(str).str.match(r"^Unnamed")]
+                df0 = _read(sheet, header=0)
+                df0 = df0.dropna(how="all")
+                missing0 = _missing_required_cols(df0)
+                if not missing0:
+                    return df0, {"sheet": sheet, "header_row": 0, "method": "header=0"}
+                if best_fallback is None:
+                    best_fallback = (df0, {"sheet": sheet, "header_row": 0, "method": "header=0", "missing": missing0})
             except Exception:
                 pass
 
-            missing = _missing_required_cols(df)
-            if not missing:
-                return df, {"sheet": sheet, "header_row": int(header_row), "method": f"guessed(score={score})"}
+            # 2) header 행 추정
+            try:
+                preview = _read(sheet, header=None, nrows=60)
+                header_row, score = _guess_header_row(preview, scan_limit=40)
 
-            if best_fallback is None:
-                best_fallback = (
-                    df,
-                    {"sheet": sheet, "header_row": int(header_row), "method": f"guessed(score={score})", "missing": missing},
-                )
-        except Exception:
-            pass
+                if header_row is None or score < min_score:
+                    continue
 
-    if best_fallback is not None:
-        return best_fallback
+                df = _read(sheet, header=int(header_row))
+                df = df.dropna(how="all")
 
-    df_last = _read(0, header=0)
-    return df_last, {"sheet": 0, "header_row": 0, "method": "fallback"}
+                # 빈 컬럼 제거(Unnamed: n)
+                try:
+                    df = df.loc[:, ~df.columns.astype(str).str.match(r"^Unnamed")]
+                except Exception:
+                    pass
+
+                missing = _missing_required_cols(df)
+                if not missing:
+                    return df, {"sheet": sheet, "header_row": int(header_row), "method": f"guessed(score={score})"}
+
+                if best_fallback is None:
+                    best_fallback = (
+                        df,
+                        {"sheet": sheet, "header_row": int(header_row), "method": f"guessed(score={score})", "missing": missing},
+                    )
+            except Exception:
+                pass
+
+        if best_fallback is not None:
+            return best_fallback
+
+        df_last = _read(0, header=0)
+        return df_last, {"sheet": 0, "header_row": 0, "method": "fallback"}
 
 
 # -------------------- 합산규칙 적용 (표현규칙에서 켠 단위에만) --------------------
@@ -1290,6 +1263,7 @@ def decide_group_delivery(deliv_set: set) -> str:
 
 
 # -------------------- PDF 1) 제품별 개수 --------------------
+@measured("build_summary_pdf")
 def build_summary_pdf(summary_df: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
 
@@ -1355,6 +1329,7 @@ def build_summary_pdf(summary_df: pd.DataFrame) -> bytes:
 
 
 # -------------------- PDF 2) 수취인별 출력 --------------------
+@measured("build_recipient_pdf")
 def build_recipient_pdf(entries: List[Dict[str, str]], footer_prefix: str = "") -> bytes:
     buf = io.BytesIO()
 
@@ -1464,6 +1439,7 @@ RESHIP_RECIPIENT_SLOTS_PER_PAGE = 12
 RESHIP_COUNT_COLOR_HEX = "#D99A9A"
 
 
+@measured("build_reship_recipient_pdf")
 def build_reship_recipient_pdf(
     entries: List[Dict[str, str]],
     start_position: int = 1,
@@ -1682,6 +1658,7 @@ def _draw_center_text(c: canvas.Canvas, font_name: str, font_size: int, x_center
     c.drawText(t)
 
 
+@measured("build_sticker_pdf")
 def build_sticker_pdf(label_texts: List[str]) -> bytes:
     """
     스티커(라벨) PDF 출력
@@ -1805,111 +1782,117 @@ def _norm_header(s: str) -> str:
     return s.strip().lower()
 
 
+@measured("build_tc_excel_bytes")
 def build_tc_excel_bytes(template_bytes: bytes, rows: List[Dict[str, str]]) -> bytes:
     wb = openpyxl.load_workbook(io.BytesIO(template_bytes))
+    try:
 
-    # 신규 템플릿 우선, 기존 템플릿도 호환
-    if "엑셀 업로드 양식" in wb.sheetnames:
-        ws = wb["엑셀 업로드 양식"]
-    elif "양식" in wb.sheetnames:
-        ws = wb["양식"]
-    else:
-        raise ValueError("TC 템플릿에 '엑셀 업로드 양식' 또는 '양식' 시트가 없습니다.")
+        # 신규 템플릿 우선, 기존 템플릿도 호환
+        if "엑셀 업로드 양식" in wb.sheetnames:
+            ws = wb["엑셀 업로드 양식"]
+        elif "양식" in wb.sheetnames:
+            ws = wb["양식"]
+        else:
+            raise ValueError("TC 템플릿에 '엑셀 업로드 양식' 또는 '양식' 시트가 없습니다.")
 
-    headers = {}
-    header_items = []
-    for col in range(1, ws.max_column + 1):
-        v = ws.cell(1, col).value
-        if v is None:
-            continue
-        key = _norm_header(v)
-        if not key:
-            continue
-        headers[key] = col
-        header_items.append((key, col, str(v)))
-
-    def col_of(label_candidates: List[str], required: bool = True) -> Optional[int]:
-        for cand in label_candidates:
-            key = _norm_header(cand)
+        headers = {}
+        header_items = []
+        for col in range(1, ws.max_column + 1):
+            v = ws.cell(1, col).value
+            if v is None:
+                continue
+            key = _norm_header(v)
             if not key:
                 continue
-            if key in headers:
-                return headers[key]
-            for hkey, hcol, _raw in header_items:
-                if key == hkey or hkey.startswith(key) or key in hkey or hkey in key:
-                    return hcol
-        if required:
-            raise KeyError(
-                f"필수 헤더를 찾지 못했습니다: {label_candidates} / 현재 헤더: {[x[2] for x in header_items]}"
-            )
-        return None
+            headers[key] = col
+            header_items.append((key, col, str(v)))
 
-    c_order_no = col_of(["판매처 주문번호", "판매처주문번호", "주문번호", "주문 번호"], required=False)
-    c_req = col_of(["배송예정일", "배송 요청일", "배송요청일", "배송요청일*"], required=True)
-    c_type = col_of(["배송유형", "배송 유형", "배송 유형*"], required=True)
-    c_orderer = col_of(["주문자이름", "주문자 이름", "주문자", "주문자*"], required=True)
-    c_receiver = col_of(["수령자이름", "수령자 이름", "수령자", "수령자*", "수취인명"], required=True)
-    c_phone = col_of(["수령자 연락처", "수령자연락처", "수취인연락처", "수취인 연락처", "수령자 연락처*"], required=True)
-    c_alimtalk = col_of(["알림톡 즉시발송", "알림톡즉시발송"], required=False)
-    c_prod = col_of(["상품명", "상품명*"], required=True)
+        def col_of(label_candidates: List[str], required: bool = True) -> Optional[int]:
+            for cand in label_candidates:
+                key = _norm_header(cand)
+                if not key:
+                    continue
+                if key in headers:
+                    return headers[key]
+                for hkey, hcol, _raw in header_items:
+                    if key == hkey or hkey.startswith(key) or key in hkey or hkey in key:
+                        return hcol
+            if required:
+                raise KeyError(
+                    f"필수 헤더를 찾지 못했습니다: {label_candidates} / 현재 헤더: {[x[2] for x in header_items]}"
+                )
+            return None
 
-    c_addr_base = col_of(["도로명 기본주소", "도로명기본주소", "수령자도로명주소", "수령자 도로명 주소", "수령자 도로명 주소*"], required=False)
-    c_addr_detail = col_of(["상세 주소", "상세주소", "상세주소*"], required=False)
-    if c_addr_base is None:
-        raise KeyError("필수 헤더를 찾지 못했습니다: 도로명 기본주소/수령자 도로명 주소")
+        c_order_no = col_of(["판매처 주문번호", "판매처주문번호", "주문번호", "주문 번호"], required=False)
+        c_req = col_of(["배송예정일", "배송 요청일", "배송요청일", "배송요청일*"], required=True)
+        c_type = col_of(["배송유형", "배송 유형", "배송 유형*"], required=True)
+        c_orderer = col_of(["주문자이름", "주문자 이름", "주문자", "주문자*"], required=True)
+        c_receiver = col_of(["수령자이름", "수령자 이름", "수령자", "수령자*", "수취인명"], required=True)
+        c_phone = col_of(["수령자 연락처", "수령자연락처", "수취인연락처", "수취인 연락처", "수령자 연락처*"], required=True)
+        c_alimtalk = col_of(["알림톡 즉시발송", "알림톡즉시발송"], required=False)
+        c_prod = col_of(["상품명", "상품명*"], required=True)
 
-    c_receive_place = col_of(["상품수령장소", "상품 수령 장소", "배송받을장소", "배송 받을 장소"], required=False)
-    c_receive_place_detail = col_of(["상품수령장소 상세설명", "상품 수령 장소 상세설명", "배송받을장소 상세설명"], required=False)
-    c_entry_method = col_of(["출입방법", "출입 방법"], required=False)
-    c_entry_detail = col_of(["출입방법 상세설명", "출입 방법 상세설명"], required=False)
+        c_addr_base = col_of(["도로명 기본주소", "도로명기본주소", "수령자도로명주소", "수령자 도로명 주소", "수령자 도로명 주소*"], required=False)
+        c_addr_detail = col_of(["상세 주소", "상세주소", "상세주소*"], required=False)
+        if c_addr_base is None:
+            raise KeyError("필수 헤더를 찾지 못했습니다: 도로명 기본주소/수령자 도로명 주소")
 
-    # 기존 값 제거(스타일/드롭다운은 보존)
-    clear_to = max(ws.max_row, len(rows) + 1)
-    for rr in range(2, clear_to + 1):
-        for cc in range(1, ws.max_column + 1):
-            ws.cell(rr, cc).value = None
+        c_receive_place = col_of(["상품수령장소", "상품 수령 장소", "배송받을장소", "배송 받을 장소"], required=False)
+        c_receive_place_detail = col_of(["상품수령장소 상세설명", "상품 수령 장소 상세설명", "배송받을장소 상세설명"], required=False)
+        c_entry_method = col_of(["출입방법", "출입 방법"], required=False)
+        c_entry_detail = col_of(["출입방법 상세설명", "출입 방법 상세설명"], required=False)
 
-    def put(rr: int, cc: Optional[int], value) -> None:
-        if cc is not None:
-            ws.cell(rr, cc).value = "" if value is None else value
+        # 기존 값 제거(스타일/드롭다운은 보존)
+        clear_to = max(ws.max_row, len(rows) + 1)
+        max_column = ws.max_column
+        for rr in range(2, clear_to + 1):
+            for cc in range(1, max_column + 1):
+                ws.cell(rr, cc).value = None
 
-    start_row = 2
-    for i, r in enumerate(rows):
-        rr = start_row + i
-        req_day = r.get("배송예정일", r.get("배송요청일", ""))
-        full_addr = str(r.get("수령자도로명주소", "") or "").strip()
-        base_addr = str(r.get("도로명기본주소", "") or "").strip()
-        detail_addr = str(r.get("상세주소", "") or "").strip()
+        def put(rr: int, cc: Optional[int], value) -> None:
+            if cc is not None:
+                ws.cell(rr, cc).value = "" if value is None else value
 
-        # 2026-06 신규 TC 양식 요청사항
-        # - 판매처 주문번호는 입력하지 않음
-        # - 상세주소를 따로 분리하지 않고 전체 주소를 도로명 기본주소에 입력
-        if not full_addr:
-            full_addr = " ".join([x for x in [base_addr, detail_addr] if x]).strip()
+        row_font = Font(name="맑은 고딕", size=11)
+        start_row = 2
+        for i, r in enumerate(rows):
+            rr = start_row + i
+            req_day = r.get("배송예정일", r.get("배송요청일", ""))
+            full_addr = str(r.get("수령자도로명주소", "") or "").strip()
+            base_addr = str(r.get("도로명기본주소", "") or "").strip()
+            detail_addr = str(r.get("상세주소", "") or "").strip()
 
-        put(rr, c_order_no, "")
-        put(rr, c_prod, r.get("상품명", ""))
-        put(rr, c_req, req_day)
-        put(rr, c_type, _sanitize_tc_delivery_type(r.get("배송유형", ""), r.get("그룹배송구분", "")))
-        put(rr, c_orderer, _limit_tc_name_20(r.get("주문자", "")))
-        put(rr, c_receiver, _limit_tc_name_20(r.get("수령자", "")))
-        put(rr, c_phone, r.get("수령자연락처", ""))
-        put(rr, c_alimtalk, "Y")
-        put(rr, c_addr_base, full_addr or base_addr)
-        put(rr, c_addr_detail, "")
-        put(rr, c_receive_place, TC_RECEIVE_PLACE_FIXED)
-        put(rr, c_receive_place_detail, "")
-        put(rr, c_entry_method, TC_ENTRY_METHOD_FIXED)
-        put(rr, c_entry_detail, r.get("출입방법상세설명", r.get("배송메세지", "")))
+            # 2026-06 신규 TC 양식 요청사항
+            # - 판매처 주문번호는 입력하지 않음
+            # - 상세주소를 따로 분리하지 않고 전체 주소를 도로명 기본주소에 입력
+            if not full_addr:
+                full_addr = " ".join([x for x in [base_addr, detail_addr] if x]).strip()
 
-        # 템플릿 2행 B/C 열에 남아 있던 작은 글씨 스타일(Arial 10 등)을 방지하고,
-        # 실제 업로드 데이터 행의 글자 크기를 통일합니다. 날짜/드롭다운/서식은 유지됩니다.
-        for cc in range(1, ws.max_column + 1):
-            ws.cell(rr, cc).font = Font(name="맑은 고딕", size=11)
+            put(rr, c_order_no, "")
+            put(rr, c_prod, r.get("상품명", ""))
+            put(rr, c_req, req_day)
+            put(rr, c_type, _sanitize_tc_delivery_type(r.get("배송유형", ""), r.get("그룹배송구분", "")))
+            put(rr, c_orderer, _limit_tc_name_20(r.get("주문자", "")))
+            put(rr, c_receiver, _limit_tc_name_20(r.get("수령자", "")))
+            put(rr, c_phone, r.get("수령자연락처", ""))
+            put(rr, c_alimtalk, "Y")
+            put(rr, c_addr_base, full_addr or base_addr)
+            put(rr, c_addr_detail, "")
+            put(rr, c_receive_place, TC_RECEIVE_PLACE_FIXED)
+            put(rr, c_receive_place_detail, "")
+            put(rr, c_entry_method, TC_ENTRY_METHOD_FIXED)
+            put(rr, c_entry_detail, r.get("출입방법상세설명", r.get("배송메세지", "")))
 
-    out = io.BytesIO()
-    wb.save(out)
-    return out.getvalue()
+            # 템플릿 2행 B/C 열에 남아 있던 작은 글씨 스타일(Arial 10 등)을 방지하고,
+            # 실제 업로드 데이터 행의 글자 크기를 통일합니다. 날짜/드롭다운/서식은 유지됩니다.
+            for cc in range(1, max_column + 1):
+                ws.cell(rr, cc).font = row_font
+
+        out = io.BytesIO()
+        wb.save(out)
+        return out.getvalue()
+    finally:
+        wb.close()
 
 
 # =====================================================
@@ -1920,19 +1903,17 @@ def render_pdf_pages_to_images(file_bytes: bytes, zoom: float = 2.0) -> list[byt
     PDF 각 페이지를 PNG 스크린샷으로 렌더링하여 bytes 리스트 반환
     zoom: 1.0~3.5 (클수록 선명/용량 증가)
     """
+    fitz = _load_fitz()
     if fitz is None:
         raise RuntimeError("스크린샷 저장은 pymupdf가 필요합니다. (pip install pymupdf)")
 
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
     out: list[bytes] = []
     mat = fitz.Matrix(zoom, zoom)
-
-    for i in range(doc.page_count):
-        page = doc.load_page(i)
-        pix = page.get_pixmap(matrix=mat, alpha=False)
-        out.append(pix.tobytes("png"))
-
-    doc.close()
+    with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+        for i in range(doc.page_count):
+            pix = doc.load_page(i).get_pixmap(matrix=mat, alpha=False)
+            out.append(pix.tobytes("png"))
+            del pix
     return out
 
 
@@ -1947,6 +1928,7 @@ def merge_png_pages_to_one(png_bytes_list: list[bytes]) -> bytes:
     if len(png_bytes_list) == 1:
         return png_bytes_list[0]
 
+    Image = _load_image()
     if Image is None:
         return png_bytes_list[0]
 
@@ -2163,6 +2145,7 @@ def to_3_per_row(df: pd.DataFrame, n: int = 3) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+@measured("make_pdf_bytes")
 def make_pdf_bytes(df: pd.DataFrame, title: str) -> bytes:
     """
     1번 코드 스타일(landscape A4 + NanumGothic 폰트) 유지
@@ -2665,6 +2648,12 @@ def render_mapping_rules_page():
             st.rerun()
 
 
+def _invalidate_order_summary():
+    for key in ("excel_summary_df", "excel_default_unit", "last_sum_df_long", "show_register_panel"):
+        st.session_state.pop(key, None)
+
+
+@measured("render_excel_results_page")
 def render_excel_results_page():
     st.title("📥 엑셀 업로드")
     st.caption("엑셀 업로드 → 제품별 집계 + 수취인별 PDF + 스티커용지 PDF + 컬리주문_등록양식 자동작성")
@@ -2725,6 +2714,7 @@ def render_excel_results_page():
 
     # ✅ 사용자가 라디오 버튼에서 '예'를 직접 선택한 경우에만 Google Drive에 저장/덮어쓰기
     if save_to_drive_choice == "예":
+        from drive_utils import save_excel_upload_to_drive_once
         drive_ok, drive_msg = save_excel_upload_to_drive_once(getattr(uploaded, "name", "업로드엑셀.xlsx"), uploaded_original_bytes, target_dt=datetime.now(KST_TZ))
         if drive_ok:
             st.caption(f"✅ {drive_msg}")
@@ -2741,10 +2731,10 @@ def render_excel_results_page():
     req_day_str = req_day.strftime("%Y-%m-%d")
 
     try:
-        decrypted_io = decrypt_excel(uploaded_original_bytes, password=EXCEL_PASSWORD)
-        excel_bytes = decrypted_io.getvalue()
-        raw_df, read_meta = smart_read_orders_excel(excel_bytes)
+        with decrypt_excel(uploaded_original_bytes, password=EXCEL_PASSWORD) as decrypted_io:
+            raw_df, read_meta = smart_read_orders_excel(decrypted_io.getvalue())
     except Exception as e:
+        _invalidate_order_summary()
         st.error('엑셀 읽기/복호화 실패: 비밀번호 "0000" 또는 파일 형식을 확인해 주세요.')
         st.exception(e)
         st.stop()
@@ -2775,6 +2765,7 @@ def render_excel_results_page():
         "배송메세지": col_msg,
     }.items() if v is None]
     if missing:
+        _invalidate_order_summary()
         st.error(f"필수 컬럼을 찾지 못했습니다: {', '.join(missing)}")
         st.write("현재 컬럼:", list(raw_df.columns))
         st.stop()
@@ -2791,6 +2782,7 @@ def render_excel_results_page():
     else:
         work["주문번호"] = ""
 
+    del raw_df, uploaded_original_bytes
     work["상품명"] = work["상품명"].astype(str)
     work["수량"] = pd.to_numeric(work["수량"], errors="coerce")
     work["구분"] = work["상품명"].apply(extract_variant)
@@ -2829,6 +2821,7 @@ def render_excel_results_page():
         .reset_index(drop=True)
     )
     summary["수량"] = summary["수량"].apply(fmt_qty)
+    del summary_source, exploded, mapped
 
     # ✅ 다른 페이지(제품별 합계)에서 바로 쓰도록 저장
     st.session_state["excel_summary_df"] = summary.copy()
@@ -3128,7 +3121,9 @@ def render_excel_results_page():
 
 
 
+@measured("render_reship_page")
 def render_reship_page():
+    from reship import parse_reship_text
     st.title("🔁 재배송")
     st.caption("재배송 정보를 자유롭게 붙여넣고 '반영'을 누르면 수취인·연락처·주소·배송메모·상품을 분석합니다.")
 
@@ -3496,6 +3491,7 @@ def render_reship_page():
                     key="reship_pdf_download",
                 )
 
+@measured("render_product_totals_page")
 def render_product_totals_page():
     st.title("🧾 제품별 합계 (PACK/BOX/EA 규칙 적용)")
     st.caption("PDF 업로드 없이, 엑셀 결과(제품별 개수)를 기반으로 자동 계산합니다.")
@@ -3580,8 +3576,7 @@ def render_product_totals_page():
     try:
         pdf_bytes = make_pdf_bytes(df_wide, "제품별 합계")
 
-        sum_imgs = render_pdf_pages_to_images(pdf_bytes, zoom=3.0)
-        sum_png_one = merge_png_pages_to_one(sum_imgs)
+        sum_png_one, sum_page_count, pillow_missing = render_joined_png(pdf_bytes, zoom=3.0)
 
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -3630,12 +3625,13 @@ def render_product_totals_page():
                     st.warning(sync_msg)
                 st.info("📦 사이드바의 '재고관리'로 이동하면 확인할 수 있어요.")
 
-        if Image is None and len(sum_imgs) > 1:
+        if pillow_missing and sum_page_count > 1:
             st.warning("⚠️ Pillow(PIL)가 없어 제품별합계 스크린샷은 1페이지만 PNG로 저장됩니다. 전체를 1장으로 합치려면 Pillow 설치가 필요합니다.")
     except Exception as e:
         st.error(f"제품별 합계 PDF/PNG 생성 실패: {e} (fonts/NanumGothic.ttf 또는 pymupdf 확인)")
 
 
+@measured("render_inventory_page")
 def render_inventory_page():
     st.title("재고관리")
 
@@ -3950,12 +3946,15 @@ elif page == "product_totals":
 elif page == "inventory":
     render_inventory_page()
 elif page == "invoice_register":
+    from invoice import render_invoice_register_page
     render_invoice_register_page()
 elif page == "reship":
     render_reship_page()
 elif page == "bulk_stock":
+    from stock import render_bulk_stock_page
     render_bulk_stock_page()
 elif page == "sales_calc":
+    from sales import render_sales_calc_page
     render_sales_calc_page()
 else:
     render_excel_results_page()

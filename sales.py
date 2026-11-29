@@ -108,35 +108,37 @@ def _sales_detect_header_row(df: pd.DataFrame, max_scan: int = 30) -> int:
     return 0
 
 
+def _sales_iter_excel_sheets(file_bytes: bytes):
+    with _sales_decrypt_excel_bytes(file_bytes, EXCEL_PASSWORD) as bio, pd.ExcelFile(bio, engine="openpyxl") as xls:
+        for name in xls.sheet_names:
+            df = xls.parse(sheet_name=name, header=None)
+            if df is None or df.empty:
+                continue
+
+            header_row = _sales_detect_header_row(df, max_scan=30)
+            header = df.iloc[header_row].astype(str).str.strip().tolist()
+
+            # make header unique (avoid duplicate col names)
+            seen = {}
+            new_cols = []
+            for h in header:
+                h2 = (h or "").strip()
+                if h2.lower() == "nan" or h2 == "":
+                    h2 = "col"
+                cnt = seen.get(h2, 0)
+                new_cols.append(h2 if cnt == 0 else f"{h2}_{cnt}")
+                seen[h2] = cnt + 1
+
+            data = df.iloc[header_row + 1 :].copy()
+            data.columns = new_cols
+            data = data.dropna(how="all").reset_index(drop=True)
+            del df
+            yield name, data
+            del data
+
+
 def _sales_read_excel_sheets(file_bytes: bytes) -> Dict[str, pd.DataFrame]:
-    bio = _sales_decrypt_excel_bytes(file_bytes, EXCEL_PASSWORD)
-    raw = pd.read_excel(bio, sheet_name=None, header=None, engine="openpyxl")
-
-    sheets: Dict[str, pd.DataFrame] = {}
-    for name, df in raw.items():
-        if df is None or df.empty:
-            continue
-
-        header_row = _sales_detect_header_row(df, max_scan=30)
-        header = df.iloc[header_row].astype(str).str.strip().tolist()
-
-        # make header unique (avoid duplicate col names)
-        seen = {}
-        new_cols = []
-        for h in header:
-            h2 = (h or "").strip()
-            if h2.lower() == "nan" or h2 == "":
-                h2 = "col"
-            cnt = seen.get(h2, 0)
-            new_cols.append(h2 if cnt == 0 else f"{h2}_{cnt}")
-            seen[h2] = cnt + 1
-
-        data = df.iloc[header_row + 1 :].copy()
-        data.columns = new_cols
-        data = data.dropna(how="all").reset_index(drop=True)
-        sheets[name] = data
-
-    return sheets
+    return dict(_sales_iter_excel_sheets(file_bytes))
 
 
 def _sales_compute_from_sheets(sheets: Dict[str, pd.DataFrame]) -> Tuple[float, set]:
@@ -153,7 +155,7 @@ def _sales_compute_from_sheets(sheets: Dict[str, pd.DataFrame]) -> Tuple[float, 
     total_amount = 0.0
     nonzero_people_keys: set = set()
 
-    for _, df in sheets.items():
+    for _, df in (sheets.items() if isinstance(sheets, dict) else sheets):
         cols = [str(c).strip() for c in df.columns]
 
         amount_col = _sales_find_col(cols, AMOUNT_CANDS)
@@ -184,10 +186,14 @@ def _sales_compute_from_sheets(sheets: Dict[str, pd.DataFrame]) -> Tuple[float, 
     return total_amount, nonzero_people_keys
 
 
+from memory_diag import measured
+
+@measured("sales_compute_file")
 def _sales_compute_from_file_bytes(file_bytes: bytes) -> tuple[float, set]:
     """기존 매출계산 로직을 파일 바이트 기준으로 재사용합니다."""
-    sheets = _sales_read_excel_sheets(file_bytes)
-    return _sales_compute_from_sheets(sheets)
+    from contextlib import closing
+    with closing(_sales_iter_excel_sheets(file_bytes)) as sheets:
+        return _sales_compute_from_sheets(sheets)
 
 
 def _sales_drive_date_folder_name(dt_obj) -> str:
@@ -785,8 +791,7 @@ def render_sales_calc_page():
 
                 for i, f in enumerate(uploaded_files, start=1):
                     try:
-                        sheets = _sales_read_excel_sheets(f.getvalue())
-                        amount_sum, keyset = _sales_compute_from_sheets(sheets)
+                        amount_sum, keyset = _sales_compute_from_file_bytes(f.getvalue())
 
                         unique_count = len(keyset)  # 파일 내부(시트 포함) 중복 제거
                         shipping_calc = unique_count * 3500

@@ -193,8 +193,11 @@ def save_excel_upload_to_drive_once(filename: str, file_bytes: bytes, target_dt:
     target_dt = target_dt or datetime.now(KST_TZ)
     year_folder_name = _drive_year_folder_name(target_dt)
     date_folder_name = _drive_date_folder_name(target_dt)
-    digest_src = f"{year_folder_name}/{date_folder_name}/{safe_name}".encode("utf-8") + b"\0" + (file_bytes or b"")
-    digest = hashlib.sha256(digest_src).hexdigest()
+    hasher = hashlib.sha256()
+    hasher.update(f"{year_folder_name}/{date_folder_name}/{safe_name}".encode("utf-8"))
+    hasher.update(b"\0")
+    hasher.update(file_bytes or b"")
+    digest = hasher.hexdigest()
     state_key = f"drive_upload_excel_results_{digest}"
 
     if st.session_state.get(state_key):
