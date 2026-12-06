@@ -382,8 +382,13 @@ def extract_variant(name: str) -> str:
     return u
 
 
-def normalize_text(s: str) -> str:
-    s = (s or "").strip()
+def normalize_text(s) -> str:
+    # Data editor blank cells may be None, NaN, or pandas.NA.
+    if not isinstance(s, str):
+        if pd.isna(s):
+            return ""
+        s = str(s)
+    s = s.strip()
     s = re.sub(r"\s+", " ", s)
     return s
 
