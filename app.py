@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import hashlib
+from functools import lru_cache
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -725,11 +726,10 @@ def load_mapping_rules() -> List[Dict]:
     return rules
 
 
-def apply_mapping(actual_name: str, rules: List[Dict]) -> Tuple[str, bool, Optional[int]]:
-    actual = normalize_text(actual_name)
-    if not actual:
-        return "", False, None
-
+def build_mapping_matcher(rules: List[Dict]):
+    """Prepare rules once per upload; preserve the original non-contains precedence."""
+    prepared = []
+    contains_rules = []
     for r in rules:
         if not r.get("enabled", True):
             continue
@@ -737,27 +737,59 @@ def apply_mapping(actual_name: str, rules: List[Dict]) -> Tuple[str, bool, Optio
         mt = normalize_text(r.get("match_type", "contains")) or "contains"
         pattern = normalize_text(r.get("pattern", ""))
         display = normalize_text(r.get("display_name", ""))
-        sr = _safe_int(r.get("sum_rule"))
-
-        if not pattern or not display:
+        if not pattern or not display or mt not in {"exact", "contains", "regex"}:
             continue
 
-        matched = False
-        if mt == "exact":
-            matched = (actual == pattern)
-        elif mt == "contains":
-            matched = (pattern in actual)
-        elif mt == "regex":
+        sr = _safe_int(r.get("sum_rule"))
+        if sr is not None and sr < 2:
+            sr = None
+        result = (display, True, sr)
+        regex = None
+        if mt == "regex":
             try:
-                matched = bool(re.search(pattern, actual))
+                regex = re.compile(pattern)
             except re.error:
-                matched = False
+                continue
+        prepared.append((mt, pattern, result, regex))
+        if mt == "contains":
+            contains_rules.append((pattern, result))
 
-        if matched:
-            if sr is not None and sr < 2:
-                sr = None
-            return display, True, sr
+    # Stable sort: equal-length contains patterns retain their original order.
+    contains_rules.sort(key=lambda r: len(r[0]), reverse=True)
 
+    def match(actual_name: str) -> Tuple[str, bool, Optional[int]]:
+        actual = normalize_text(actual_name)
+        if not actual:
+            return "", False, None
+
+        # Keep the original first matching rule to avoid changing exact/regex priority.
+        for mt, pattern, result, regex in prepared:
+            if mt == "exact":
+                if actual == pattern:
+                    return result
+            elif mt == "regex":
+                if regex.search(actual):
+                    return result
+            elif pattern in actual:
+                # Only an already-winning contains rule can be replaced by a
+                # longer matching contains rule. Equal lengths keep the old winner.
+                for longer_pattern, longer_result in contains_rules:
+                    if len(longer_pattern) <= len(pattern):
+                        break
+                    if longer_pattern in actual:
+                        return longer_result
+                return result
+
+        return _mapping_fallback(actual)
+
+    return match
+
+
+def apply_mapping(actual_name: str, rules: List[Dict]) -> Tuple[str, bool, Optional[int]]:
+    return build_mapping_matcher(rules)(actual_name)
+
+
+def _mapping_fallback(actual: str) -> Tuple[str, bool, Optional[int]]:
     # fallback
     s = re.sub(r"^\s*채소팜\s*", "", actual)
     s = re.sub(r"\([^)]*\)", "", s).strip()
@@ -2611,9 +2643,10 @@ def render_mapping_rules_page():
     st.markdown(
         """
 **매칭방식 설명**
-- **contains**: `패턴`이 `엑셀 상품명` 안에 포함되면 매칭
+- **contains**: `패턴`이 `엑셀 상품명` 안에 포함되면 매칭. 여러 contains 규칙이 일치하면 가장 긴 패턴 우선 (길이가 같으면 기존 순서 유지)
 - **exact**: `패턴`과 `엑셀 상품명`이 완전히 동일할 때만 매칭
 - **regex**: `패턴`을 정규식으로 해석해 매칭
+- 기존 순서에서 exact 또는 regex가 가장 먼저 일치하면 해당 규칙을 그대로 적용
 
 **합산규칙(N)**  
 - N=5, 단위가 표현규칙에 포함된 경우(개/봉/통/팩 등) → 8개 주문 시 `5개 1개` + `3개 1개`로 표현
@@ -2792,7 +2825,14 @@ def render_excel_results_page():
     work["수량"] = pd.to_numeric(work["수량"], errors="coerce")
     work["구분"] = work["상품명"].apply(extract_variant)
 
-    mapped = work["상품명"].apply(lambda x: apply_mapping(x, mapping_rules))
+    # Local, bounded cache: reuse repeated product names only within this upload.
+    # Rules are rebuilt every run so edits always take effect on the next processing.
+    match_product = lru_cache(maxsize=2048)(build_mapping_matcher(mapping_rules))
+    try:
+        mapped = work["상품명"].apply(match_product)
+    finally:
+        match_product.cache_clear()
+        del match_product
     work["제품명"] = mapped.apply(lambda t: t[0])
     work["매칭성공"] = mapped.apply(lambda t: t[1])
     work["합산규칙"] = mapped.apply(lambda t: t[2])
