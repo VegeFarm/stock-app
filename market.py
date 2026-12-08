@@ -76,17 +76,213 @@ def validate_config(data):
         if category and category!=expected_category: raise ValueError('옵션 카테고리 연결 정보 오류')
         seen.add((p,i)); oo.append({'product':p,'id':i,'label':label,'category':expected_category,'enabled':bool(o.get('enabled',True)), **({'origin':str(o['origin'])} if o.get('origin') else {})})
     return {'version':1,'categories':cats,'ratios':rr,'weights':ww,'options':oo,
-            'catalog_updated_at':str(data.get('catalog_updated_at') or '')}
+            'catalog_updated_at':str(data.get('catalog_updated_at') or ''),
+            'catalog_snapshot': validate_snapshot(data.get('catalog_snapshot', oo)),
+            'catalog_history': validate_history(data.get('catalog_history', [])),
+            'rule_refs': validate_refs(data.get('rule_refs',{}),rr,ww)}
 
 
-def replace_catalog(cfg, rows):
-    """Validate a complete import before replacing the last saved catalog."""
+def option_fields(value):
+    label=option_text(value).replace('㎏','kg')
+    matches=list(SPEC.finditer(label))
+    if len(matches)==1 and '~' not in label:
+        m=matches[0]
+        name=label[:m.start()].strip() or label
+        spec=re.sub(r'\s+', '', m.group(0))
+    else:
+        name=label; spec='확인 필요'
+    return label,name,spec
+
+
+def option_key(o):
+    return str(o['product']),str(o['id'])
+
+
+def catalog_snapshot(rows):
+    return [{k:o[k] for k in ('product','id','label','category','enabled') if k in o} for o in rows]
+
+
+def validate_snapshot(rows):
+    if not isinstance(rows,list): raise ValueError('상품목록 비교 기록 형식 오류')
+    out=[]; seen=set()
+    for o in rows:
+        p,i=option_key(o); label=str(o['label']); cat=str(o['category'])
+        if not p.isdigit() or not i.isdigit() or not label.strip() or not cat or (p,i) in seen:
+            raise ValueError('상품목록 비교 기록 오류')
+        seen.add((p,i)); out.append({'product':p,'id':i,'label':label,'category':cat,'enabled':bool(o.get('enabled',True))})
+    return out
+
+
+def validate_history(history):
+    if not isinstance(history,list): raise ValueError('상품목록 업데이트 기록 형식 오류')
+    out=[]
+    for h in history[-5:]:
+        if not isinstance(h,dict) or not isinstance(h.get('events'),list): raise ValueError('업데이트 기록 오류')
+        events=[{k:str(e.get(k,'')) for k in ('type','name','before','after','detail')} for e in h['events']]
+        out.append({'at':str(h.get('at','')),'source':str(h.get('source','')),'initial':bool(h.get('initial',False)),'events':events})
+    return out
+
+
+def validate_refs(refs,ratios,weights):
+    if not isinstance(refs,dict): raise ValueError('기존 규칙 비교 기록 형식 오류')
+    out={'ratios':{},'weights':{}}
+    for kind,values in [('ratios',ratios),('weights',weights)]:
+        for key,rows in refs.get(kind,{}).items():
+            if key not in values: continue
+            if not isinstance(rows,list): raise ValueError('규칙 비교 기록 오류')
+            clean=[]; seen=set()
+            for r in rows:
+                p,i=option_key(r)
+                if not p.isdigit() or not i.isdigit() or (p,i) in seen: raise ValueError('규칙 비교 옵션번호 오류')
+                seen.add((p,i))
+                clean.append({**{k:str(r[k]) for k in ('product','id','category','name','spec','display')},'enabled':bool(r.get('enabled',True))})
+            out[kind][key]=sorted(clean,key=lambda r:(r['product'],r['id']))
+    return out
+
+
+def catalog_diff(old,new,matcher=None):
+    """Compare options, ignoring live stock and the display ordinal. Pair only unambiguous unmatched names."""
+    def info(o):
+        label,name,spec=option_fields(o['label'])
+        return {**o,'name':name,'spec':spec,'clean':label}
+    before={option_key(o):info(o) for o in old}; after={option_key(o):info(o) for o in new}
+    pairs=[]; events=[]
+    for key in sorted(before.keys() & after.keys()): pairs.append((before.pop(key),after.pop(key)))
+    for fields in [('category','name'),('name',)]:
+        a=defaultdict(list); b=defaultdict(list)
+        for k,v in before.items(): a[tuple(v[f] for f in fields)].append(k)
+        for k,v in after.items(): b[tuple(v[f] for f in fields)].append(k)
+        for k in sorted(a.keys() & b.keys()):
+            if len(a[k])==len(b[k])==1: pairs.append((before.pop(a[k][0]),after.pop(b[k][0])))
+    def event(kind,a=None,b=None,detail=''):
+        o=b or a
+        events.append({'type':kind,'name':o['name'],'before': (a['name']+' '+a['spec']+' / '+a['category']) if a else '',
+                       'after':(b['name']+' '+b['spec']+' / '+b['category']) if b else '', 'detail':detail})
+    for a,b in pairs:
+        if a['name']!=b['name']: event('상품명 변경',a,b)
+        if a['spec']!=b['spec']: event('규격 변경',a,b)
+        if a['category']!=b['category']: event('카테고리 변경',a,b)
+        if option_key(a)!=option_key(b): event('옵션번호 변경',a,b,f"{a['product']}/{a['id']} → {b['product']}/{b['id']}")
+        if a.get('enabled',True)!=b.get('enabled',True): event('사용여부 변경',a,b,('사용' if a.get('enabled',True) else '미사용')+' → '+('사용' if b.get('enabled',True) else '미사용'))
+    for a in before.values(): event('상품 삭제',a)
+    for b in after.values(): event('상품 추가',b)
+    def category_sets(rows):
+        out=defaultdict(set)
+        for o in rows:
+            label,name,_=option_fields(o['label'])
+            if matcher:
+                display,ok,_=matcher(option_text(o['label']))
+                if ok: name=display
+            out[name].add(o['category'])
+        return out
+    x,y=category_sets(old),category_sets(new)
+    for name in sorted(x.keys()|y.keys()):
+        a,b=x[name],y[name]
+        if a!=b and (len(a)>1 or len(b)>1):
+            events.append({'type':'중복 카테고리 변경','name':name,'before':' / '.join(sorted(a)),'after':' / '.join(sorted(b)),'detail':''})
+    return events
+
+
+def rule_fingerprint(rows):
+    """Existing Naver option keys only; no generated product identifier."""
+    out=[]
+    for r in rows:
+        label,name,spec=option_fields(r['label'])
+        out.append({'product':str(r['product']),'id':str(r['id']),'category':r['category'],
+                    'name':name,'spec':spec,'display':r.get('display',''), 'enabled':bool(r.get('enabled',True))})
+    return sorted(out,key=lambda r:(r['product'],r['id']))
+
+
+def rule_links(items, stock_cfg, matcher):
+    links={'ratios':defaultdict(list),'weights':defaultdict(list)}
+    for group in catalog_groups(items).values():
+        if not group[0]['matched']: continue
+        display=group[0]['display']
+        links['weights'][display].extend(group)
+        base,_=resolve_stock_base(display,stock_cfg,matcher)
+        if base: links['ratios'][base].extend(group)
+    return links
+
+
+def seed_rule_refs(cfg,items,stock_cfg,matcher):
+    links=rule_links(items,stock_cfg,matcher)
+    changed=False
+    for kind in ('ratios','weights'):
+        for key in cfg[kind]:
+            if key not in cfg['rule_refs'][kind] and links[kind].get(key):
+                cfg['rule_refs'][kind][key]=rule_fingerprint(links[kind][key]); changed=True
+    return changed
+
+
+def remember_rule(cfg,kind,key,rows):
+    if rows is None: cfg['rule_refs'][kind].pop(key,None)
+    else: cfg['rule_refs'][kind][key]=rule_fingerprint(rows)
+
+
+def rule_issues(cfg,items,stock_cfg,matcher):
+    links=rule_links(items,stock_cfg,matcher); issues=[]
+    for kind,title in [('ratios','재고 배분'),('weights','중량 환산')]:
+        for key in cfg[kind]:
+            rows=links[kind].get(key,[]); ref=cfg['rule_refs'][kind].get(key)
+            reasons=[]
+            if not rows: reasons.append('현재 상품목록 또는 기존 기준상품과 연결되지 않음')
+            elif not any(r['enabled'] for r in rows): reasons.append('사용 중인 옵션 없음')
+            if ref is not None and ref!=rule_fingerprint(rows):
+                reasons.append('기존 설정 저장 당시와 옵션·규격·상품명·카테고리 또는 사용여부가 달라짐')
+            if kind=='ratios' and rows:
+                try:
+                    specs={spec_amount(r['label'],cfg['weights'].get(r['display'])) for r in rows if r['enabled']}
+                    if len(specs)>1: reasons.append('장보기 옵션 판매 규격 불일치 — 균등 배분 불가')
+                except ValueError: reasons.append('판매 규격 확인 필요')
+            if kind=='weights' and rows:
+                try:
+                    units={spec_amount(r['label'])[0] for r in rows if r['enabled']}
+                    if units and units!={cfg[kind][key]['unit']}: reasons.append('현재 판매 단위와 환산 단위 불일치')
+                except ValueError: reasons.append('판매 규격 확인 필요')
+            if reasons:
+                def describe(values):
+                    return ' / '.join(f"{r['display'] or r['name']} {r['spec']} ({r['category']}, {'사용' if r['enabled'] else '미사용'})" for r in values) or '없음'
+                issues.append({'kind':kind,'key':key,'규칙':title,'상품명':key,'확인 내용':' / '.join(reasons),
+                               '설정 당시':describe(ref) if ref is not None else '비교 기록 없음',
+                               '현재':describe(rule_fingerprint(rows))})
+    return issues
+
+
+def allocation_review(cfg,base,display,options,matcher):
+    """Guard only explicitly configured allocations; never change normal-only products."""
+    items=catalog_items({'options':options},matcher)
+    linked=[r for r in items if r['matched'] and r['display']==display]
+    current=rule_fingerprint(linked)
+    ref=cfg.get('rule_refs',{}).get('ratios',{}).get(base)
+    if ref is not None and ref!=current:
+        raise ValueError('장보기 옵션 또는 상품명 변경 — 재고 배분 규칙 확인 후 다시 저장 필요')
+    keys={option_key(r) for r in linked}
+    raw_names={r['name'] for r in current}
+    for name,old in cfg.get('rule_refs',{}).get('weights',{}).items():
+        if name not in cfg['weights']: continue
+        if name==display or keys & {option_key(r) for r in old} or raw_names & {r['name'] for r in old}:
+            if name!=display or old!=current:
+                raise ValueError('기존 중량 환산규칙 연결 변경 — 확인 필요')
+    if display in cfg['weights']:
+        units={spec_amount(r['label'])[0] for r in linked if r['enabled']}
+        if units and units!={cfg['weights'][display]['unit']}:
+            raise ValueError('현재 판매 단위와 중량 환산규칙 불일치')
+
+def replace_catalog(cfg, rows, source='수동', matcher=None, stock_cfg=None):
+    """Validate the complete import before comparing and replacing the last saved catalog."""
     if not cfg['categories'] or not rows:
         raise ValueError('불러온 옵션이 없습니다. 기존 목록을 유지합니다.')
     if {str(o['product']) for o in rows} != set(cfg['categories'].values()):
         raise ValueError('등록된 카테고리의 옵션이 누락되었습니다.')
-    new = {**cfg, 'options':rows,
-           'catalog_updated_at':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(timespec='seconds')}
+    old=validate_config(cfg)
+    stamp=datetime.now(ZoneInfo('Asia/Seoul')).isoformat(timespec='seconds')
+    new=validate_config({**old,'options':rows,'catalog_updated_at':stamp})
+    previous=old['catalog_snapshot']
+    if matcher is not None and stock_cfg is not None:
+        seed_rule_refs(new,catalog_items({'options':previous},matcher),stock_cfg,matcher)
+    events=catalog_diff(previous,new['options'],matcher) if previous else []
+    new['catalog_history']=(old['catalog_history']+[{'at':stamp,'source':source,'initial':not bool(previous),'events':events}])[-5:]
+    new['catalog_snapshot']=catalog_snapshot(new['options'])
     return validate_config(new)
 
 
@@ -94,18 +290,8 @@ def catalog_items(cfg, matcher):
     """Build views from saved option labels; no network or stock query."""
     items=[]
     for o in cfg['options']:
-        label=option_text(o['label']).replace('㎏','kg')
-        matches=list(SPEC.finditer(label))
-        # Retain the original option if the specification is ambiguous.
-        if len(matches)==1 and '~' not in label:
-            m=matches[0]
-            name=label[:m.start()].strip()
-            spec=m.group(0).replace(' ','')
-            suffix=label[m.end():].strip()
-            if suffix: spec+=' '+suffix
-        else:
-            name=label; spec='확인 필요'
-        display,ok,_=matcher(label)
+        label,name,spec=option_fields(o['label'])
+        display,ok,_=matcher(option_text(o['label']))
         key=('mapped',display) if ok else ('raw',name)
         items.append({**o,'name':name or label,'spec':spec,'display':display if ok else '',
                       'matched':bool(ok),'group':key})
@@ -247,6 +433,7 @@ def plan_allocations(rows, actions, missing, cfg, options, match_product):
             display,ok,_=match_product(group[0][1])
             if not ok: raise ValueError('일반상품 상품명 매칭 실패')
             if any(match_product(x[1])[:2] != (display,True) for x in group): raise ValueError('일반상품 표시명 불일치')
+            allocation_review(cfg,b,display,options,match_product)
             linked=[o for o in options if match_product(option_text(o['label']))[:2] == (display,True) and o.get('enabled',True)]
             if ratios[b]==100 and not linked:
                 for key,_,d,_ in group: deltas[key]=d
