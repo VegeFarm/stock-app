@@ -351,7 +351,7 @@ def catalog_groups(items):
     return groups
 
 
-def resolve_stock_base(display, stock_cfg, matcher):
+def resolve_stock_base(display, stock_cfg, matcher, require_rules=True):
     """The ratio key must be the existing MAP/MUL base, not a guessed alias."""
     candidates=[]
     for p in stock_cfg.get('products',[]):
@@ -366,7 +366,7 @@ def resolve_stock_base(display, stock_cfg, matcher):
     if len(candidates)!=1:
         return None, '재고 산출 기준 상품 미연결' if not candidates else '재고 산출 기준 상품 중복: '+', '.join(candidates)
     base=candidates[0]
-    if not stock_cfg.get('rules',{}).get(base):
+    if require_rules and not stock_cfg.get('rules',{}).get(base):
         return None, f'{base}: MAP/MUL 규칙 미등록'
     return base, ''
 
@@ -436,6 +436,24 @@ def compare_sale_units(items, stock_cfg, matcher, expression_rules):
     return sorted(result,key=lambda r:r['name'])
 
 
+def allocation_catalog_items(cfg, stock_cfg, matcher):
+    """Only compare products with an explicitly saved allocation rule.
+    Existing option keys identify changed aliases even when a mapping was removed.
+    """
+    ratios=cfg.get('ratios',{})
+    if not ratios: return []
+    refs=[r for base,rs in cfg.get('rule_refs',{}).get('ratios',{}).items() if base in ratios for r in rs]
+    keys={option_key(r) for r in refs}
+    names={r['display'] or r['name'] for r in refs}
+    result=[]
+    for group in catalog_groups(catalog_items(cfg,matcher)).values():
+        first=group[0]; name=first['display'] or first['name']
+        base,_=resolve_stock_base(name,stock_cfg,matcher,require_rules=False)
+        if name in ratios or base in ratios or name in names or keys.intersection(option_key(r) for r in group):
+            result.extend(group)
+    return result
+
+
 def cached_sale_unit_comparison(cfg, stock_cfg, mapping_rules, matcher, expression_rules):
     """Derived cache on the existing persistent disk, invalidated by input content.
 
@@ -443,7 +461,8 @@ def cached_sale_unit_comparison(cfg, stock_cfg, mapping_rules, matcher, expressi
     falls back to an in-process calculation.
     """
     import hashlib
-    inputs={'version':2,'options':catalog_snapshot(cfg['options']),
+    inputs={'version':3,'options':catalog_snapshot(cfg['options']),
+            'ratios':sorted(cfg.get('ratios',{})), 'ratio_refs':cfg.get('rule_refs',{}).get('ratios',{}),
             'products':stock_cfg.get('products',[]),'rules':stock_cfg.get('rules',{}),
             'mapping':mapping_rules,'expressions':expression_rules}
     key=hashlib.sha256(json.dumps(inputs,ensure_ascii=False,sort_keys=True,default=str).encode('utf-8')).hexdigest()
@@ -453,7 +472,7 @@ def cached_sale_unit_comparison(cfg, stock_cfg, mapping_rules, matcher, expressi
         if cached.get('fingerprint')==key and isinstance(cached.get('rows'),list):
             return cached['rows']
     except (OSError,ValueError,AttributeError): pass
-    rows=compare_sale_units(catalog_items(cfg,matcher),stock_cfg,matcher,expression_rules)
+    rows=compare_sale_units(allocation_catalog_items(cfg,stock_cfg,matcher),stock_cfg,matcher,expression_rules)
     try:
         path.parent.mkdir(parents=True,exist_ok=True)
         fd,tmp=tempfile.mkstemp(dir=path.parent,prefix='market_units_',suffix='.tmp')
