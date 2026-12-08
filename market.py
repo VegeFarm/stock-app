@@ -327,6 +327,93 @@ def resolve_stock_base(display, stock_cfg, matcher):
     return base, ''
 
 
+# Read-only comparison of persisted rules. This does not change allocation math.
+def compare_sale_units(items, stock_cfg, matcher, expression_rules):
+    """Classify only explicit units; output expression rules are hints, not sale specs."""
+    pack, box, ea = expression_rules
+    result=[]
+    for group in catalog_groups(items).values():
+        active=[r for r in group if r.get('enabled',True)]
+        if not active: continue
+        name=active[0]['display'] if active[0]['matched'] else active[0]['name']
+        row={'name':name,'matched':bool(active[0]['matched']), 'normal_specs':[],
+             'market_specs':list(dict.fromkeys(r['spec'] for r in active)),
+             'unit':'','status':'unknown','reason':'','hint':''}
+        result.append(row)
+        hints=[]
+        for rules,unit,key,mult in ((pack,'팩','size_g',1),(box,'박스','size_kg',1000),(ea,'개','size_g',1)):
+            if name in rules:
+                try:
+                    g=Decimal(str(rules[name][key]))*mult
+                    if g.is_finite() and g>0: hints.append(f'1{unit} = {g.normalize():f}g')
+                except (ValueError,ArithmeticError,KeyError,TypeError): pass
+        row['hint']=' / '.join(hints)
+        if not row['matched']:
+            row['reason']='상품명 매칭 규칙 미연결'; continue
+        try: market_units={spec_amount(r['label'])[0] for r in active}
+        except ValueError:
+            row['reason']='장보기 판매 규격 확인 필요'; continue
+        base,error=resolve_stock_base(name,stock_cfg,matcher)
+        if not base:
+            row['reason']=error; continue
+        product=next(p for p in stock_cfg['products'] if p.get('name')==base)
+        base_kw=str(product.get('keyword') or base).strip()
+        normal_units=set(); incomplete=False
+        for rule in stock_cfg['rules'][base]:
+            keyword=str(rule.get('keyword') or '').strip()
+            if not keyword: incomplete=True; continue
+            scoped=keyword if base_kw in keyword else f'{base_kw} {keyword}'
+            try:
+                unit,amount=spec_amount(scoped)
+                # Retain human-readable g/kg/count from the actual keyword.
+                _,_,spec=option_fields(scoped.replace(',',''))
+                if spec=='확인 필요': raise ValueError('규격 없음')
+                normal_units.add(unit)
+                if spec not in row['normal_specs']: row['normal_specs'].append(spec)
+            except ValueError: incomplete=True
+        if incomplete or not normal_units:
+            row['reason']='일반상품 MAP/MUL 키워드에 명확한 판매 규격이 없음'; continue
+        if len(normal_units)!=1 or len(market_units)!=1:
+            row['reason']='여러 판매 단위가 혼용됨 — 개별 확인 필요'; continue
+        nu=next(iter(normal_units)); mu=next(iter(market_units))
+        if nu==mu:
+            row['status']='same'; continue
+        if nu=='g' and mu in ('통','개','팩','봉','단','박스'):
+            row['status']='needed'; row['unit']=mu; continue
+        row['reason']='기존 장보기 환산 방식(개수→g)으로 자동 판단할 수 없는 단위 조합'
+    return sorted(result,key=lambda r:r['name'])
+
+
+def cached_sale_unit_comparison(cfg, stock_cfg, mapping_rules, matcher, expression_rules):
+    """Derived cache on the existing persistent disk, invalidated by input content.
+
+    No live API, no new IDs, no writes to user rules. Read-only cache failure
+    falls back to an in-process calculation.
+    """
+    import hashlib
+    inputs={'version':1,'options':catalog_snapshot(cfg['options']),
+            'products':stock_cfg.get('products',[]),'rules':stock_cfg.get('rules',{}),
+            'mapping':mapping_rules,'expressions':expression_rules}
+    key=hashlib.sha256(json.dumps(inputs,ensure_ascii=False,sort_keys=True,default=str).encode('utf-8')).hexdigest()
+    path=config_path().with_name('market_unit_comparison.json')
+    try:
+        cached=json.loads(path.read_text(encoding='utf-8'))
+        if cached.get('fingerprint')==key and isinstance(cached.get('rows'),list):
+            return cached['rows']
+    except (OSError,ValueError,AttributeError): pass
+    rows=compare_sale_units(catalog_items(cfg,matcher),stock_cfg,matcher,expression_rules)
+    try:
+        path.parent.mkdir(parents=True,exist_ok=True)
+        fd,tmp=tempfile.mkstemp(dir=path.parent,prefix='market_units_',suffix='.tmp')
+        try:
+            with os.fdopen(fd,'w',encoding='utf-8') as f:
+                json.dump({'fingerprint':key,'rows':rows},f,ensure_ascii=False)
+            os.replace(tmp,path)
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+    except OSError: pass
+    return rows
+
 def load_config():
     p=config_path()
     if not p.exists(): return validate_config({})

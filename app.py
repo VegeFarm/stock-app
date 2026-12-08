@@ -2536,7 +2536,7 @@ def compute_product_totals_from_summary(
     agg = aggregate(items)
 
     rows = []
-    for product in agg.keys():
+    for product in sorted(agg.keys()):  # 가나다순: 일반상품·장보기 합산 후 최종 정렬
         rows.append({
             "제품명": product,
             "합계": format_total_custom(
