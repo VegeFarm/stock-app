@@ -12,7 +12,8 @@ def fmt_qty_no_zero(x):
         return str(x)
 
 
-def render_bulk_stock_page():
+def render_bulk_stock_page(match_product=None):
+    import market
     import io
     import json
     import os
@@ -780,6 +781,24 @@ def render_bulk_stock_page():
         header_row, name_idx, inv_idx = find_header_row_and_columns(ws, name_col=name_col, inv_col=inv_col)
 
         actions, df_missing = build_actions(cfg, inputs)
+        market_cfg = market.load_config()
+        use_market = any(b in market_cfg['ratios'] and float(q or 0) != 0 for b,q in inputs.items())
+        option_rows, excluded = [], set()
+        plan, option_plan = None, {}
+        # Exclude shopping parents from regular stock matching even without allocation rules.
+        hdr = {str(c.value).strip():c.column for c in ws[header_row] if c.value is not None}
+        for rr in range(header_row+1,ws.max_row+1):
+            if (hdr.get('옵션명') and market.is_market(ws.cell(rr,hdr['옵션명']).value)) or (hdr.get('상품번호') and str(ws.cell(rr,hdr['상품번호']).value or '').strip() in market_cfg['categories'].values()):
+                excluded.add(rr)
+        if use_market:
+            if not market_cfg['categories'] or match_product is None:
+                raise ValueError('천원의 장보기 카테고리 연동 및 상품명 매칭 규칙을 먼저 확인하세요.')
+            option_rows, more_excluded = market.excel_options(ws, header_row, market_cfg)
+            excluded |= more_excluded
+            normal_rows = [(rr,str(ws.cell(rr,name_idx).value)) for rr in range(header_row+1,ws.max_row+1) if rr not in excluded and ws.cell(rr,name_idx).value not in (None,'','필수')]
+            plan, option_plan, warnings = market.plan_allocations(normal_rows, actions, df_missing, market_cfg, option_rows, match_product)
+            if warnings:
+                df_missing = pd.concat([df_missing,pd.DataFrame([{'사유':x} for x in warnings])],ignore_index=True)
 
         def match_action(a: Dict[str, Any], name_str: str) -> bool:
             toks = a.get("match_tokens") or []
@@ -789,6 +808,8 @@ def render_bulk_stock_page():
         changed_row_indices: List[int] = []
 
         for r in range(header_row + 1, ws.max_row + 1):
+            if r in excluded:
+                continue
             name_val = ws.cell(r, name_idx).value
             if name_val is None or str(name_val).strip() == "":
                 continue
@@ -805,7 +826,7 @@ def render_bulk_stock_page():
             if not matched:
                 continue
 
-            delta = sum(float(m["delta"]) for m in matched)
+            delta = plan.get(r, 0) if plan is not None else sum(float(m["delta"]) for m in matched)
             if abs(delta) < 1e-12:
                 continue
 
@@ -826,6 +847,10 @@ def render_bulk_stock_page():
                 "원천상품": ", ".join(sorted({b for m in matched for b in m.get("bases", [])})),
             })
 
+        if option_plan:
+            option_changes = market.apply_excel_option_deltas(ws, option_rows, option_plan)
+            changes.extend(option_changes)
+            changed_row_indices.extend(c['행번호'] for c in option_changes)
         # Embed current config into output Excel (portable persistence)
         embed_config_into_workbook(wb, cfg)
 
@@ -1351,6 +1376,24 @@ def render_bulk_stock_page():
         if df_work.empty:
             return df_work, pd.DataFrame(), df_missing
 
+        market_cfg = market.load_config()
+        active = any(b in market_cfg['ratios'] and float(q or 0) != 0 for b,q in inputs.items())
+        cats = set(market_cfg['categories'].values())
+        known_origins = {str(o.get('origin')) for o in market_cfg['options'] if o.get('origin')}
+        def is_parent(row):
+            return str(row.get('channelProductNo')) in cats or str(row.get('originProductNo')) in known_origins or '골라담기' in str(row.get('name') or '')
+        df_work = df_work.loc[~df_work.apply(is_parent,axis=1)].copy()
+        plan, option_plan, live_options = None, {}, []
+        if active:
+            if match_product is None: raise ValueError('상품명 매칭 규칙 연결 실패')
+            # No live writes if options cannot be retrieved/validated.
+            live_options = market.fetch_live_options(market_cfg)
+            origin_ids = {str(o['origin']) for o in live_options}
+            df_work = df_work.loc[~df_work['originProductNo'].astype(str).isin(origin_ids)].copy()
+            plan, option_plan, warnings = market.plan_allocations([(idx,str(row['name'])) for idx,row in df_work.iterrows()],actions,df_missing,market_cfg,live_options,match_product)
+            if warnings: df_missing = pd.concat([df_missing,pd.DataFrame([{'사유':x} for x in warnings])],ignore_index=True)
+        st.session_state['_market_pending_options'] = (live_options, option_plan)
+
         def match_action(a: Dict[str, Any], name_str: str) -> bool:
             toks = a.get("match_tokens") or []
             return bool(toks) and all((t in name_str) for t in toks)
@@ -1362,7 +1405,7 @@ def render_bulk_stock_page():
             matched = [a for a in actions if match_action(a, name_str)]
             if not matched:
                 continue
-            delta = sum(float(m.get("delta") or 0) for m in matched)
+            delta = plan.get(idx, 0) if plan is not None else sum(float(m.get("delta") or 0) for m in matched)
             if abs(delta) < 1e-12:
                 continue
             before_qty = float(row.get("stockQuantity") or 0)
@@ -1840,12 +1883,20 @@ def render_bulk_stock_page():
                             memo_text = build_auto_memo_text(names, inputs)
                             auto_state["memo_text"] = memo_text
                             telegram_send_message(memo_text)
-                            df_products = pd.DataFrame(auto_state.get("products_records") or [])
+                            st.session_state.pop("_market_pending_options", None)
+                            df_products = fetch_naver_products_df()
                             _updated_df, df_changes, df_missing = apply_actions_to_products_df(df_products, cfg, inputs)
                             df_to_push = df_changes.copy() if isinstance(df_changes, pd.DataFrame) else pd.DataFrame()
                             if not df_to_push.empty and "증감" in df_to_push.columns:
                                 df_to_push = df_to_push[df_to_push["증감"].astype(float) > 0].copy()
                             api_result = push_stock_updates(df_to_push)
+                            _live_options, _option_plan = st.session_state.pop("_market_pending_options", ([], {}))
+                            if _option_plan:
+                                try:
+                                    _market_result = market.push_live_options(_live_options, increments=_option_plan)
+                                    api_result["sent"] = api_result.get("sent", 0) + int(_market_result.get("sent", 0))
+                                except Exception as e:
+                                    raise RuntimeError(f"일반상품 재고 반영 요청 후 장보기 반영 실패: {e}. 중복 반영 방지를 위해 전체 재실행하지 말고 실제 재고를 확인하세요.") from e
                             summary_text = summarize_auto_result(api_result.get("sent", 0), df_changes, df_missing, api_result)
                             auto_state["summary_text"] = summary_text
                             auto_state["status"] = "done"
@@ -1920,12 +1971,20 @@ def render_bulk_stock_page():
                         memo_text = build_auto_memo_text(names, inputs)
                         auto_state["memo_text"] = memo_text
                         telegram_send_message(memo_text)
-                        df_products = pd.DataFrame(auto_state.get("products_records") or [])
+                        st.session_state.pop("_market_pending_options", None)
+                        df_products = fetch_naver_products_df()
                         _updated_df, df_changes, df_missing = apply_actions_to_products_df(df_products, cfg, inputs)
                         df_to_push = df_changes.copy() if isinstance(df_changes, pd.DataFrame) else pd.DataFrame()
                         if not df_to_push.empty:
                             df_to_push = df_to_push[df_to_push["증감"].astype(float) > 0].copy()
                         api_result = push_stock_updates(df_to_push)
+                        _live_options, _option_plan = st.session_state.pop("_market_pending_options", ([], {}))
+                        if _option_plan:
+                            try:
+                                _market_result = market.push_live_options(_live_options, increments=_option_plan)
+                                api_result["sent"] = api_result.get("sent", 0) + int(_market_result.get("sent", 0))
+                            except Exception as e:
+                                raise RuntimeError(f"일반상품 재고 반영 요청 후 장보기 반영 실패: {e}. 중복 반영 방지를 위해 전체 재실행하지 말고 실제 재고를 확인하세요.") from e
                         summary_text = summarize_auto_result(api_result.get("sent", 0), df_changes, df_missing, api_result)
                         auto_state["summary_text"] = summary_text
                         auto_state["status"] = "done"

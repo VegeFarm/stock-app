@@ -93,6 +93,7 @@ from config import (
 )
 from memory_diag import measured
 from png_stream import render_joined_png
+import market
 
 
 # -------------------- Atomic write helpers --------------------
@@ -998,6 +999,8 @@ def sidebar_expression_rules():
 # -------------------- Excel decrypt / read --------------------
 @measured("decrypt_excel")
 def decrypt_excel(uploaded_bytes: bytes, password: str = EXCEL_PASSWORD) -> io.BytesIO:
+    if uploaded_bytes.startswith(b"PK\x03\x04"):
+        return io.BytesIO(uploaded_bytes)
     if msoffcrypto is None:
         raise ModuleNotFoundError("msoffcrypto not installed")
     decrypted = io.BytesIO()
@@ -2583,6 +2586,10 @@ with st.sidebar:
     if st.button("🧰 재고일괄변경", use_container_width=True):
         st.session_state["page"] = "bulk_stock"
         st.rerun()
+    if st.button("🛒 천원의 장보기", use_container_width=True):
+        st.session_state["page"] = "market"
+        st.session_state["market_page"] = "주문 출력"
+        st.rerun()
     if st.button("💰 매출계산", use_container_width=True):
         st.session_state["page"] = "sales_calc"
         st.rerun()
@@ -2686,8 +2693,58 @@ def render_mapping_rules_page():
             st.rerun()
 
 
+def order_summary(base, bundle_units, default_unit):
+    cols = ["제품명", "구분", "수량"]
+    if base.empty:
+        return pd.DataFrame(columns=cols)
+    source = base.groupby(["구매자명", "수취인명", "통합배송지", "제품명", "구분", "합산규칙"], as_index=False, sort=False, dropna=False)["수량"].sum()
+    exploded = explode_sum_rule_rows(source, bundle_units, default_unit)
+    if exploded.empty:
+        return pd.DataFrame(columns=cols)
+    summary = exploded.groupby(["제품명", "구분"], as_index=False)["수량"].sum().sort_values(["제품명", "구분"], kind="mergesort").reset_index(drop=True)
+    summary["수량"] = summary["수량"].apply(fmt_qty)
+    return summary
+
+
+def combined_order_summary():
+    normal = st.session_state.get("excel_summary_df")
+    small = st.session_state.get("market_summary")
+    if normal is None and small is None:
+        return None, []
+    issues = []
+    cfg = market.load_config()
+    small = small.copy() if small is not None else pd.DataFrame(columns=["제품명", "구분", "수량"])
+    for i, row in small.iterrows():
+        name, spec = str(row["제품명"]), str(row["구분"])
+        weight = cfg["weights"].get(name)
+        if weight:
+            try:
+                unit, amount = market.spec_amount(spec, weight)
+                if unit == "g":
+                    small.at[i, "구분"] = f"{amount:f}g"
+            except ValueError as e:
+                issues.append(f"{name}: {e}")
+    frames = [x for x in (normal, small) if x is not None and not x.empty]
+    combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["제품명", "구분", "수량"])
+    # A mixed count/weight product must not silently lose the second component in legacy stock registration.
+    units = defaultdict(set)
+    for name, spec, qty in summary_to_items(combined, st.session_state.get("excel_default_unit", "개")):
+        try:
+            unit, _ = market.spec_amount(spec)
+            units[name].add(unit)
+        except ValueError:
+            pass  # legacy unusual normal specs are kept as-is
+    for name in set(small["제품명"]):
+        if len(units[name]) > 1:
+            issues.append(f"{name}: 중량과 개수 혼용 — 장보기 중량 환산규칙 확인")
+    bad = st.session_state.get("market_order_issues")
+    if bad is not None and not bad.empty:
+        issues.append("장보기 미매칭/규격 누락: " + ", ".join(bad["상품명"].astype(str).unique()))
+    return combined, issues
+
+
 def _invalidate_order_summary():
-    for key in ("excel_summary_df", "excel_default_unit", "last_sum_df_long", "show_register_panel"):
+    for key in ("excel_summary_df", "excel_default_unit", "last_sum_df_long", "show_register_panel", "market_base", "market_summary", "market_req_day", "market_bundle_units", "market_order_issues"):
         st.session_state.pop(key, None)
 
 
@@ -2745,13 +2802,24 @@ def render_excel_results_page():
 
     uploaded = st.file_uploader("비밀번호(0000) 엑셀 업로드 (.xlsx)", type=["xlsx"], key="orders_excel_uploader")
     if uploaded is None:
-        st.info("엑셀을 업로드하면 결과 표와 다운로드가 나타납니다.")
-        st.stop()
+        if st.session_state.get("orders_source_bytes") is None:
+            st.info("엑셀을 업로드하면 결과 표와 다운로드가 나타납니다.")
+            st.stop()
+        st.caption("마지막 업로드 파일: " + st.session_state.get("orders_source_name", ""))
+        if st.button("업로드 데이터 초기화"):
+            _invalidate_order_summary()
+            st.session_state.pop("orders_source_bytes", None)
+            st.session_state.pop("orders_source_name", None)
+            st.rerun()
+        uploaded_original_bytes = st.session_state["orders_source_bytes"]
+    else:
+        uploaded_original_bytes = uploaded.getvalue()
+        st.session_state["orders_source_bytes"] = uploaded_original_bytes
+        st.session_state["orders_source_name"] = uploaded.name
 
-    uploaded_original_bytes = uploaded.getvalue()
 
     # ✅ 사용자가 라디오 버튼에서 '예'를 직접 선택한 경우에만 Google Drive에 저장/덮어쓰기
-    if save_to_drive_choice == "예":
+    if save_to_drive_choice == "예" and uploaded is not None:
         from drive_utils import save_excel_upload_to_drive_once
         drive_ok, drive_msg = save_excel_upload_to_drive_once(getattr(uploaded, "name", "업로드엑셀.xlsx"), uploaded_original_bytes, target_dt=datetime.now(KST_TZ))
         if drive_ok:
@@ -2822,6 +2890,8 @@ def render_excel_results_page():
 
     del raw_df, uploaded_original_bytes
     work["상품명"] = work["상품명"].astype(str)
+    work["장보기"] = work["옵션정보"].map(market.is_market)
+    work.loc[work["장보기"], "상품명"] = work.loc[work["장보기"], "옵션정보"].map(market.option_text)
     work["수량"] = pd.to_numeric(work["수량"], errors="coerce")
     work["구분"] = work["상품명"].apply(extract_variant)
 
@@ -2839,45 +2909,30 @@ def render_excel_results_page():
 
     base = work[(work["수량"].notna()) & (work["제품명"] != "")].copy()
 
-    # 같은 수취인이 동일 상품을 새벽/익일로 나눠 주문한 경우에도
-    # 합산규칙을 적용하기 전에 수량을 먼저 합칩니다.
-    # (수취인별 출력과 동일한 그룹 기준을 사용)
+    # 주문 분류는 포장 출력 전에 수행. 합계에서는 각 그룹을 합산한다.
+    market_base = base.loc[base["장보기"]].copy()
+    base = base.loc[~base["장보기"]].copy()
     summary_recipient_keys = ["구매자명", "수취인명", "통합배송지"]
-    summary_source = (
-        base.groupby(
-            summary_recipient_keys + ["제품명", "구분", "합산규칙"],
-            as_index=False,
-            sort=False,
-            dropna=False,
-        )["수량"]
-        .sum()
-    )
-
-    exploded = explode_sum_rule_rows(
-        summary_source[["제품명", "구분", "수량", "합산규칙"]],
-        bundle_units=bundle_units,
-        default_unit=default_unit,
-    )
-
-    summary = (
-        exploded.groupby(["제품명", "구분"], as_index=False)["수량"]
-        .sum()
-        .sort_values(["제품명", "구분"], kind="mergesort")
-        .reset_index(drop=True)
-    )
-    summary["수량"] = summary["수량"].apply(fmt_qty)
-    del summary_source, exploded, mapped
-
-    # ✅ 다른 페이지(제품별 합계)에서 바로 쓰도록 저장
-    st.session_state["excel_summary_df"] = summary.copy()
+    summary = order_summary(base, bundle_units, default_unit)
+    market_summary = order_summary(market_base, bundle_units, default_unit)
+    st.session_state["excel_summary_df"] = summary
+    st.session_state["market_summary"] = market_summary
+    st.session_state["market_base"] = market_base
+    st.session_state["market_req_day"] = req_day_str
+    st.session_state["market_bundle_units"] = bundle_units
     st.session_state["excel_default_unit"] = default_unit
+    bad_market = work.loc[work["장보기"] & (~work["매칭성공"] | work["수량"].isna() | (work["구분"] == ""))]
+    st.session_state["market_order_issues"] = bad_market[["상품명", "수량"]].copy()
+    if base.empty:
+        st.info("일반상품 주문이 없습니다. 천원의 장보기 메뉴에서 주문을 출력할 수 있습니다.")
+        return
 
     # -------------------- Results --------------------
     with st.expander("✅ 결과 (제품명 / 구분 / 수량)", expanded=False):
         st.dataframe(summary, use_container_width=True, height=520)
 
     with st.expander("⚠️ 미매칭/누락 행 (규칙 추가용)", expanded=False):
-        bad = work[(work["매칭성공"] == False) | (work["수량"].isna())].copy()
+        bad = work[~work["장보기"] & ((work["매칭성공"] == False) | (work["수량"].isna()))].copy()
         st.dataframe(bad.head(300), use_container_width=True)
 
     # 제품별 개수 PDF 다운로드
@@ -3541,7 +3596,7 @@ def render_product_totals_page():
     st.title("🧾 제품별 합계 (PACK/BOX/EA 규칙 적용)")
     st.caption("PDF 업로드 없이, 엑셀 결과(제품별 개수)를 기반으로 자동 계산합니다.")
 
-    summary_df = st.session_state.get("excel_summary_df")
+    summary_df, market_issues = combined_order_summary()
     default_unit = st.session_state.get("excel_default_unit", "개")
 
     if summary_df is None or len(summary_df) == 0:
@@ -3613,6 +3668,9 @@ def render_product_totals_page():
     )
 
     st.session_state["last_sum_df_long"] = df_long.copy()
+    if market_issues:
+        st.warning("장보기 확인 필요: " + " / ".join(market_issues))
+        st.caption("누락을 방지하기 위해 재고등록을 잠시 비활성화합니다.")
 
     st.subheader("🧾 제품별 합계")
     st.dataframe(df_wide, use_container_width=True, hide_index=True)
@@ -3641,10 +3699,10 @@ def render_product_totals_page():
                 use_container_width=True,
             )
         with c3:
-            if st.button("📦 재고등록", use_container_width=True):
+            if st.button("📦 재고등록", use_container_width=True, disabled=bool(market_issues)):
                 st.session_state["show_register_panel"] = True
 
-        if st.session_state.get("show_register_panel"):
+        if st.session_state.get("show_register_panel") and not market_issues:
             st.markdown("#### 📝 재고등록 (1차/2차/3차)")
             target = st.radio("등록할 차수", ["1차", "2차", "3차"], horizontal=True, key="register_target")
             add_mode = st.checkbox("기존 값에 누적(더하기)", value=False, key="register_add_mode")
@@ -3997,7 +4055,10 @@ elif page == "reship":
     render_reship_page()
 elif page == "bulk_stock":
     from stock import render_bulk_stock_page
-    render_bulk_stock_page()
+    render_bulk_stock_page(build_mapping_matcher(load_mapping_rules()))
+elif page == "market":
+    from market_ui import render_market_page
+    render_market_page(globals())
 elif page == "sales_calc":
     from sales import render_sales_calc_page
     render_sales_calc_page()

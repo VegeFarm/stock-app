@@ -335,6 +335,24 @@ def render_invoice_register_page():
             + df2[col2_addr].map(inv_norm_text)
         )
 
+        from market import is_market, MARKET_LABEL, NORMAL_LABEL
+        col1_option = inv_get_column(df1, ["옵션정보", "옵션"], required=False)
+        col2_product = inv_get_column(df2, ["상품명"], required=False)
+        df1["__kind"] = df1[col1_option].map(lambda v: "market" if is_market(v) else "normal") if col1_option else "normal"
+        groups = df1.groupby("__key")["__kind"].agg(lambda v: set(v)).to_dict()
+        def tracking_kind(row):
+            label = inv_clean_header_text(row[col2_product]) if col2_product else ""
+            if label == MARKET_LABEL: return "market"
+            if label == NORMAL_LABEL: return "normal"
+            kinds = groups.get(row["__key"], set())
+            # Legacy/manual labels: safe only if customer has one order group.
+            if len(kinds) == 1: return next(iter(kinds))
+            return "unknown"
+        df2["__kind"] = df2.apply(tracking_kind, axis=1)
+        df1["__key"] += "|" + df1["__kind"]
+        df2["__key"] += "|" + df2["__kind"]
+        df2 = df2.loc[df2["__kind"] != "unknown"].copy()
+
         skipped_cancelled = 0
         cancelled_keys = set()
         if col2_status:
