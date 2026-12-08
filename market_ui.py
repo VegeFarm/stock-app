@@ -284,10 +284,16 @@ def render_pricing(cfg,a):
         for i,k in enumerate(labels):
             with (c1 if i%2==0 else c2):
                 pct=k in ('dawn_share','recovery')
-                values[k]=st.number_input(labels[k],min_value=0.0 if pct else (1 if k in ('free','round') else 0),max_value=100.0 if pct else 999999990,value=float(settings[k]) if pct else int(settings[k]),step=1.0 if pct else 1)
+                values[k]=st.number_input(labels[k],min_value=1 if k in ('free','round') else 0,max_value=100 if pct else 999999990,value=mp.integer_display(settings[k]),step=1,format='%d')
+                if pct and mp.dec(settings[k])!=int(mp.dec(settings[k])):
+                    st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
         if st.form_submit_button('💾 가격책정 규칙 저장',use_container_width=True):
             cfg['pricing']=mp.validate({**conf,'settings':values}); _save(cfg)
-    st.caption(f"저장된 판매가 반영 배송비율: {mp.shipping_rate(settings)*100:.3f}%")
+    metrics=mp.shipping_summary(settings)
+    c1,c2,c3=st.columns(3)
+    c1.metric('판매가 반영 배송비율',f"{metrics['rate']:.2f}%")
+    c2.metric('무료배송 기준 부담액',f"{metrics['burden']:,}원")
+    c3.metric('배송비 전액 회수 주문액','회수 불가' if metrics['full'] is None else f"{metrics['full']:,}원")
     with st.expander(f'🚫 가격책정 제외 상품 관리 ({len(conf["excluded"])}개)',expanded=False):
         st.caption('수정양식에는 전시상태가 없습니다. 전시중지 상품번호를 직접 추가하고 재전시할 때 제거하세요. 재고가 0이라는 이유로는 제외하지 않습니다. 기존 전달 CSV의 전시중지 10개가 초기값이며 현재 상태를 확인하세요.')
         with st.form('market_price_excluded_form'):
@@ -301,36 +307,60 @@ def render_pricing(cfg,a):
     st.markdown('#### 상품별 가격책정 규칙 (예외 설정)')
     st.caption('기본 상품은 별도 설정이 필요 없습니다. 지정 중량·판매가 비율·고정가만 필요할 때 설정하세요. 기준 일반상품과 기준 수량은 항상 자동으로 선정됩니다.')
     items,matcher=_catalog(cfg,a)
-    names=sorted(set([r['name'] for r in conf['rules'] if r['method']!='proportional']+[r['display'] if r['matched'] else r['name'] for r in items]))
+    catalog_rows=mp.rule_catalog_rows(items,conf['rules'],matcher)
+    groups=market.catalog_groups(items)
+    choices={_group_label(group):group for group in groups.values()}
+    # Include removed exceptions so they can be inspected or reset, without duplicating aliases.
+    for rule in conf['rules']:
+        if rule['method']!='proportional' and not catalog_rows.get(rule['name']):
+            choices.setdefault(rule['name'],[])
+    names=sorted(choices)
     name=st.selectbox('상품명 검색',names,index=None,placeholder='상품명 검색 또는 선택',key='market_price_rule_name')
     if name:
-        item=next((r for r in items if (r['display'] if r['matched'] else r['name'])==name),None)
-        existing=mp.find_rule(conf['rules'],item['label'] if item else name,matcher)
-        try: u,q=market.spec_amount(item['label']) if item else ('g',100)
-        except ValueError: u,q='g',100
-        old=existing or {'name':name,'title':'','base_qty':1,'unit':u,'qty':float(q),'method':'proportional','amount':float(q)}
+        group=choices[name]
+        existing=None; spec_error=''; u=q=None
+        try:
+            existing=mp.find_rule(conf['rules'],group[0]['label'],matcher) if group else next((r for r in conf['rules'] if r['name']==name),None)
+            # All options linked to an existing rule must agree, including duplicate categories.
+            u,q=mp.catalog_spec(catalog_rows.get(existing['name'],[]) if existing else group)
+        except ValueError as e:
+            spec_error=str(e)
+        old=existing or {'name':(group[0]['name'] if group and not group[0]['matched'] else name),'title':'','base_qty':1,'unit':u or 'g','qty':float(q or 1),'method':'proportional','amount':float(q or 1)}
+        changed=bool(existing and u is not None and existing['method']!='proportional' and (u,q)!=(old['unit'],mp.dec(old['qty'])))
+        if spec_error: st.warning(spec_error)
+        elif changed: st.warning(f"판매 규격 변경: {old['qty']:g}{old['unit']} → {q:g}{u}. 예외 설정값을 확인하고 상품별 규칙을 다시 저장하세요. 저장 전까지 자동 가격 변경을 보류합니다.")
         with st.form('market_price_product_'+name):
             c1,c2=st.columns(2)
             with c1:
-                qty=st.number_input('장보기 적용 규격 수량 (예외 규칙에만 사용)',min_value=0.001,value=float(old['qty']),step=1.0)
-                unit=st.selectbox('장보기 적용 규격 단위',market.UNITS,index=market.UNITS.index(old['unit']))
+                st.text_input('장보기 적용 규격 수량',value=str(int(q)) if q is not None else '—',disabled=True)
+                st.text_input('장보기 적용 규격 단위',value=u or '—',disabled=True)
             with c2:
                 methods={'proportional':'기본 규칙 적용 (자동 선정)','weight':'지정 중량 기준','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
                 method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k])
-                amount=st.number_input('예외 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=0.001,value=float(old['amount']),step=1.0)
-            st.caption('기본 규칙은 실제 판매 규격을 자동으로 사용합니다. 예외 규칙은 장보기 적용 규격이 달라지면 확인 필요로 분류합니다.')
-            if st.form_submit_button('💾 상품별 규칙 저장',use_container_width=True):
-                rule={**old,'unit':unit,'qty':qty,'method':method,'amount':amount}
+                amount=st.number_input('예외 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=1,value=max(1,mp.integer_display(old['amount'])),step=1,format='%d')
+            st.caption('판매 규격은 상품목록 관리에서 자동으로 가져옵니다. 예외 규격 변경 시 확인 후 다시 저장하세요.')
+            if mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
+                st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
+            if st.form_submit_button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error)):
+                rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount}
                 cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
         if existing and st.button('선택 상품 기본 규칙으로 되돌리기',key='market_price_delete_'+name):
-            # Keep legacy matching metadata (including the confirmed mushroom pack conversion).
             updated=[{**r,'method':'proportional'} if r['name']==existing['name'] else r for r in conf['rules']]
             cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
     labels={'weight':'지정 중량','ratio':'판매가 비율','fixed':'고정 판매가'}
     exceptions=[r for r in conf['rules'] if r['method']!='proportional']
     with st.expander(f'📋 등록된 상품별 예외 가격책정 규칙 ({len(exceptions)}종)',expanded=False):
         if exceptions:
-            st.dataframe(pd.DataFrame([{'상품명':r['name'],'장보기 규격':f"{r['qty']:g}{r['unit']}",'방식':labels[r['method']],'설정값':r['amount']} for r in exceptions]),hide_index=True,use_container_width=True)
+            records=[]
+            for r in exceptions:
+                try:
+                    unit,qty=mp.catalog_spec(catalog_rows.get(r['name'],[]))
+                    spec=f'{int(qty)}{unit}'
+                    status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '규격 변경 — 확인 필요'
+                except ValueError as e:
+                    spec='—'; status=str(e)
+                records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']],'설정값':max(1,mp.integer_display(r['amount'])),'상태':status})
+            st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True)
         else: st.caption('등록된 예외 규칙 없음')
 
 
@@ -340,11 +370,11 @@ def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
     st.markdown('#### 💰 가격 자동 계산')
     st.caption('수정양식의 일반상품 판매가와 장보기 규격을 비교합니다. 일반상품 판매가는 변경하지 않습니다. 가격 변경 파일은 옵션·재고 편집 파일과 별도로 생성하세요.')
     conf=mp.validate(cfg.get('pricing',{}))
-    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],'auto-min-v2-no-shared-conversion'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],'auto-min-v3-catalog-spec'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
     cached=st.session_state.get('market_price_result')
     if st.button('자동 가격 계산',use_container_width=True,key='market_price_calculate') or not cached or cached[0]!=token:
         normal,parents=price_inputs
-        results=mp.calculate(rows,normal,parents,conf,matcher)
+        results=mp.calculate(rows,normal,parents,conf,matcher,catalog=cfg['options'])
         cached=(token,results); st.session_state['market_price_result']=cached
     results=cached[1]
     normal,_=price_inputs

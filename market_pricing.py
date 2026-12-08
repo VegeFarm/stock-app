@@ -1,5 +1,5 @@
 """Market price recommendations. No network calls and no general-product writes."""
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from collections import defaultdict
 import re
 import market
@@ -57,6 +57,21 @@ def shipping_rate(s):
     share=dec(s['dawn_share'])/100
     return (dec(s['normal'])*(1-share)+dec(s['dawn'])*share)*dec(s['recovery'])/100/dec(s['free'])
 
+def shipping_summary(s):
+    """Display-only metrics; the pricing rate keeps its full precision."""
+    share=dec(s['dawn_share'])/100
+    average=dec(s['normal'])*(1-share)+dec(s['dawn'])*share
+    rate=shipping_rate(s)
+    burden=average-rate*dec(s['free'])
+    full=0 if average==0 else (None if rate==0 else int((average/rate).to_integral_value(rounding=ROUND_CEILING)))
+    return {'rate':(rate*100).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP),
+            'burden':int(burden.to_integral_value(rounding=ROUND_HALF_UP)), 'full':full}
+
+
+def integer_display(v):
+    return int(dec(v).to_integral_value(rounding=ROUND_HALF_UP))
+
+
 def option_bounds(base):
     # Uploaded seller-center guide, combination options (not books).
     base=int(base)
@@ -78,6 +93,38 @@ def find_rule(rules,label,matcher):
         if len(candidates)==1: return candidates[0]
         if len(candidates)>1: raise ValueError('가격책정 기준 상품 중복')
     return None
+
+def rule_catalog_rows(items,rules,matcher):
+    """Associate current catalog options using the same rule matching as pricing."""
+    out=defaultdict(list)
+    for item in items:
+        try:
+            rule=find_rule(rules,item['label'],matcher)
+        except ValueError:
+            # Ambiguous rule mapping must never activate an exception.
+            continue
+        if rule: out[rule['name']].append(item)
+    return out
+
+
+def catalog_spec(items):
+    """Do not guess a single specification for conflicting or missing options."""
+    if not items: raise ValueError('상품목록에 없음 — 예외 규칙 비활성')
+    specs={market.spec_amount(item['label']) for item in items}
+    if len(specs)!=1: raise ValueError('상품목록 내 판매 규격이 서로 다릅니다.')
+    unit,qty=next(iter(specs))
+    if qty!=int(qty): raise ValueError('상품목록 규격이 정수가 아닙니다. 판매 규격을 확인하세요.')
+    return unit,qty
+
+
+def check_rule_spec(rule, unit, qty, catalog_rows=None):
+    """Saved qty/unit are the last confirmed spec, not editable catalog data."""
+    if catalog_rows is not None:
+        current=catalog_spec(catalog_rows.get(rule['name'],[]))
+        if current!=(unit,qty): raise ValueError('수정양식과 상품목록 판매 규격 불일치 — 상품목록을 최신 상태로 업데이트하세요.')
+    if (unit,qty)!=(rule['unit'],dec(rule['qty'])):
+        raise ValueError('장보기 판매 규격 변경 — 가격책정 예외 설정을 확인하고 다시 저장하세요.')
+
 
 def read_prices(ws,header,cfg):
     cols={str(c.value).strip():c.column for c in ws[header] if c.value is not None}
@@ -166,8 +213,9 @@ def select_reference(candidates, target, rule):
     # Same quantity: highest listed selling price. Product ID breaks exact ties deterministically.
     return sorted(same,key=lambda v:(-v[1]['price'],v[1]['product']))[0]
 
-def calculate(rows,normal,parents,pricing,matcher):
+def calculate(rows,normal,parents,pricing,matcher,catalog=None):
     conf=validate(pricing); settings=conf['settings']; rate=shipping_rate(settings); results=[]
+    catalog_rows=rule_catalog_rows(catalog,conf['rules'],matcher) if catalog is not None else None
     # Index once per calculation; stock zero is deliberately not a filter.
     excluded=set(conf['excluded']); by_name=defaultdict(list)
     for c in normal:
@@ -183,7 +231,7 @@ def calculate(rows,normal,parents,pricing,matcher):
             if not matched: raise ValueError('상품명 매칭 규칙 확인 필요')
             unit,qty=market.spec_amount(o['label']); rule=find_rule(conf['rules'],o['label'],matcher)
             method=rule['method'] if rule else 'proportional'
-            if rule and method!='proportional' and (unit,qty)!=(rule['unit'],dec(rule['qty'])): raise ValueError('장보기 판매 규격 불일치 — 가격책정 규칙 확인')
+            if rule and method!='proportional': check_rule_spec(rule,unit,qty,catalog_rows)
             amount=dec(rule['amount']) if rule else qty
             target='g' if method=='weight' else (None if method=='ratio' else unit)
             n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule)
