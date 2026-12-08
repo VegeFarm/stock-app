@@ -102,6 +102,7 @@ MARKET_PAGES = [
     ('📦 판매상품 관리', '판매상품 관리'),
     ('⚙️ 재고 배분 규칙', '재고 배분 규칙'),
     ('⚖️ 단위 환산규칙', '단위 환산규칙'),
+    ('💰 가격책정 규칙', '가격책정 규칙'),
     ('📋 상품목록 관리', '상품목록 관리'),
     ('📁 설정 백업/복원', '설정 백업/복원'),
 ]
@@ -121,7 +122,7 @@ def render_market_navigation():
         st.session_state.pop('market_nav_radio', None)
     if current not in names:
         current = '주문 출력'
-    numbers = '①②③④⑤⑥'
+    numbers = '①②③④⑤⑥⑦'
     st.sidebar.title('메뉴')
     with st.sidebar.expander('📂 펼쳐보기', expanded=False):
         selected = st.radio(
@@ -150,6 +151,7 @@ def render_market_page(app):
         elif page=='재고 배분 규칙': render_ratios(cfg,app)
         elif page=='단위 환산규칙': render_weights(cfg,app)
         elif page=='판매상품 관리': render_stock(cfg,app)
+        elif page=='가격책정 규칙': render_pricing(cfg,app)
         else: render_backup(cfg)
     except Exception as e:
         st.error(str(e))
@@ -459,6 +461,104 @@ def render_weights(cfg,a):
     else: st.caption('등록된 환산규칙 없음')
 
 
+def render_pricing(cfg,a):
+    import market_pricing as mp
+    conf=mp.validate(cfg.get('pricing',{})); settings=conf['settings']
+    st.caption('기존 가격책정 엑셀의 43품목을 기본 규칙으로 사용합니다. 저장만으로 판매가는 변경되지 않습니다.')
+    with st.form('market_pricing_settings'):
+        st.markdown('#### 기본 가격책정 설정')
+        c1,c2=st.columns(2)
+        labels={'normal':'일반배송 계약단가 (원)','dawn':'새벽배송 계약단가 (원)','dawn_share':'새벽배송 주문 비중 (%)','recovery':'배송비 회수율 (%)','free':'무료배송 기준 (원)','minimum':'최소 판매가 (원)','round':'가격 올림 단위 (원)','pack':'상품당 소분비 (원)'}
+        values={}
+        for i,k in enumerate(labels):
+            with (c1 if i%2==0 else c2):
+                pct=k in ('dawn_share','recovery')
+                values[k]=st.number_input(labels[k],min_value=0.0 if pct else (1 if k in ('free','round') else 0),max_value=100.0 if pct else 999999990,value=float(settings[k]) if pct else int(settings[k]),step=1.0 if pct else 1)
+        if st.form_submit_button('💾 가격책정 규칙 저장',use_container_width=True):
+            cfg['pricing']=mp.validate({'settings':values,'rules':conf['rules']}); _save(cfg)
+    st.caption(f"저장된 판매가 반영 배송비율: {mp.shipping_rate(settings)*100:.3f}%")
+    st.markdown('#### 상품별 가격책정 규칙')
+    items,matcher=_catalog(cfg,a)
+    names=sorted(set([r['name'] for r in conf['rules']]+[r['name'] for r in items]))
+    name=st.selectbox('상품명 검색',names,index=None,placeholder='상품명 검색 또는 선택',key='market_price_rule_name')
+    if name:
+        existing=next((r for r in conf['rules'] if r['name']==name),None)
+        if existing is None:
+            # Existing workbook aliases must edit the same rule, not create duplicate identities.
+            existing=next((r for r in conf['rules'] if mp.ALIASES.get(r['name'])==name),None)
+        item=next((r for r in items if r['name']==name),None)
+        try: u,q=market.spec_amount(item['label']) if item else ('g',100)
+        except ValueError: u,q='g',100
+        old=existing or {'name':name,'title':'','base_qty':100,'unit':u,'qty':float(q),'method':'proportional','amount':float(q)}
+        with st.form('market_price_product_'+name):
+            title=st.text_input('기준 일반상품 상품명 (수정양식 원본과 동일하게)',old['title'])
+            c1,c2=st.columns(2)
+            with c1:
+                n=st.number_input('기준 일반상품 수량',min_value=0.001,value=float(old['base_qty']),step=1.0)
+                qty=st.number_input('장보기 실제 판매 수량',min_value=0.001,value=float(old['qty']),step=1.0)
+            with c2:
+                unit=st.selectbox('장보기 판매 단위',market.UNITS,index=market.UNITS.index(old['unit']))
+                methods={'proportional':'기본 규칙 적용','weight':'지정 중량 기준','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
+                method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k])
+            amount=st.number_input('방식별 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=0.001,value=float(old['amount']),step=1.0)
+            st.caption('기본 규칙은 실제 판매 수량을 사용합니다. 지정 중량은 일반상품 기준 수량도 g으로 입력하세요. 고정가도 기준 일반상품과 비교하여 상한선을 검증합니다.')
+            save=st.form_submit_button('💾 상품별 규칙 저장',use_container_width=True)
+            if save:
+                rule={'name':old['name'],'title':title,'base_qty':n,'unit':unit,'qty':qty,'method':method,'amount':amount}
+                cfg['pricing']=mp.validate({'settings':settings,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
+        if existing and st.button('선택 상품 규칙 삭제',key='market_price_delete_'+name):
+            cfg['pricing']=mp.validate({'settings':settings,'rules':[r for r in conf['rules'] if r['name']!=existing['name']]}); _save(cfg)
+    labels={'proportional':'기본 규칙','weight':'지정 중량','ratio':'판매가 비율','fixed':'고정 판매가'}
+    with st.expander(f'📋 등록된 상품별 가격책정 규칙 ({len(conf["rules"])}종)',expanded=False):
+        st.dataframe(pd.DataFrame([{'상품명':r['name'],'기준 일반상품':r['title'],'기준 수량':r['base_qty'],'장보기 규격':f"{r['qty']:g}{r['unit']}",'방식':labels[r['method']],'설정값':r['amount'] if r['method']!='proportional' else None} for r in conf['rules']]),hide_index=True,use_container_width=True)
+
+
+def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
+    import hashlib
+    import market_pricing as mp
+    st.markdown('#### 💰 가격 자동 계산')
+    st.caption('수정양식의 일반상품 판매가와 장보기 규격을 비교합니다. 일반상품 판매가는 변경하지 않습니다. 가격 변경 파일은 옵션·재고 편집 파일과 별도로 생성하세요.')
+    conf=mp.validate(cfg.get('pricing',{}))
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories']],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    cached=st.session_state.get('market_price_result')
+    if st.button('자동 가격 계산',use_container_width=True,key='market_price_calculate') or not cached or cached[0]!=token:
+        normal,parents=price_inputs
+        results=mp.calculate(rows,normal,parents,conf,matcher)
+        cached=(token,results); st.session_state['market_price_result']=cached
+    results=cached[1]
+    def records(rs):
+        return [{'카테고리':r['category'],'상품명':r['name'],'옵션명':r['label'],'현재 판매가':r['current'],'추천가':r['recommended'],'적용 판매가':r['apply'],'옵션 추가금액':r['apply']-r['base'] if r['apply'] is not None else None,'결과':r['status'],'확인 내용':r['reason']} for r in rs]
+    st.dataframe(pd.DataFrame(records(results)),hide_index=True,use_container_width=True)
+    for status,emoji in [('상한선 적용','📋'),('확인 필요','⚠️')]:
+        group=[r for r in results if r['status']==status]
+        with st.expander(f'{emoji} {"상한선 적용 상품" if status=="상한선 적용" else "가격 확인 필요 상품"} ({len(group)}개 옵션)',expanded=False):
+            if group: st.dataframe(pd.DataFrame(records(group)),hide_index=True,use_container_width=True)
+            else: st.caption('해당 상품 없음')
+    st.caption('확인 필요 상품은 현재가를 유지합니다. 직접 수정하는 경우 해당 가격과 판매 규격을 확인하세요. 중복 카테고리 상품의 판매가는 같아야 합니다.')
+    # A separate editor allows intentional manual overrides without silently changing stock or options.
+    frame=pd.DataFrame([{'카테고리':r['category'],'상품명':r['name'],'옵션명':r['label'],'현재 판매가':r['current'],'적용 판매가':r['apply'] if r['apply'] is not None else r['current']} for r in results])
+    with st.expander('💰 추천가 반영 및 개별 가격 수정',expanded=False):
+        edited=st.data_editor(frame,hide_index=True,disabled=['카테고리','상품명','옵션명','현재 판매가'],num_rows='fixed',key='market_price_ed_'+token,use_container_width=True,column_config={'적용 판매가':st.column_config.NumberColumn(min_value=0,step=10,required=True)})
+        prices={(r['product'],r['id']):v for r,v in zip(results,edited['적용 판매가']) if not pd.isna(v)}
+        changed=[r for r in results if prices.get((r['product'],r['id']),r['current'])!=r['current']]
+        if not changed: st.caption('변경할 가격이 없습니다.'); return
+        groups={}
+        for r in results: groups.setdefault(mp.norm(r['name']),[]).append(r)
+        for group in groups.values():
+            if len(group)>1 and any(r in changed for r in group) and len({prices.get((r['product'],r['id']),r['current']) for r in group})!=1:
+                st.warning('중복 카테고리 가격 불일치: '+group[0]['name']); return
+        fingerprint=hashlib.sha256(repr(sorted(prices.items())).encode()).hexdigest()[:16]
+        st.caption(f'{len(changed)}개 옵션 가격 변경 예정. 다운로드 후 판매자센터에서 반영하세요.')
+        if st.checkbox('가격과 옵션가 한도를 확인했습니다.',key='market_price_confirm_'+token+fingerprint):
+            wb=load_workbook(io.BytesIO(f.getvalue()))
+            try:
+                mp.export_prices(wb.active,header,rows,results,prices)
+                out=io.BytesIO(); wb.save(out)
+                st.download_button('가격 수정양식 다운로드',out.getvalue(),'천원의장보기_가격수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_price_download_'+fingerprint)
+            except ValueError as e: st.warning(str(e))
+            finally: wb.close()
+
+
 def render_stock(cfg,a):
     import hashlib
     st.caption('장보기 판매 옵션 및 재고를 관리합니다. 일반상품은 변경하지 않습니다.')
@@ -492,8 +592,23 @@ def render_stock(cfg,a):
             if header is None: raise ValueError('상품번호/옵션번호 열을 찾을 수 없습니다.')
             rows,_=market.excel_options(ws,header,cfg)
             market_sales.excel_prices(ws,header,rows)
+            try:
+                import market_pricing as mp
+                price_inputs=mp.read_prices(ws,header,cfg)
+                price_error=None
+            except Exception as e:
+                price_inputs=None; price_error=str(e)
         finally: wb.close()
+        del wb,ws
     matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
+    if mode=='수동':
+        with st.expander('💰 가격 자동 계산',expanded=False):
+            if price_error: st.warning('가격정보 확인 필요: '+price_error)
+            else:
+                try: render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs)
+                except Exception as e: st.warning('가격 계산 확인 필요: '+str(e))
+    else:
+        st.caption('가격책정은 수동 모드에서 최신 전체 상품 수정양식으로 계산·다운로드하세요. 자동 API 가격 변경은 지원하지 않습니다.')
     available=[c for c in market.CATEGORIES if any(r['category']==c for r in rows)]
     if not available: st.warning('저장된 카테고리 옵션이 없습니다.'); return
     cat=st.selectbox('카테고리 선택',available,key='market_sales_category_'+mode)
@@ -501,14 +616,18 @@ def render_stock(cfg,a):
     mapped=market.catalog_items({'options':selected},matcher)
     key=mode+'_'+source+'_'+cat
     df=pd.DataFrame([{'상품명':r['display'] if r['matched'] else r['name'],'옵션명':r['label'],
-        '추가금액':r['price'],'현재 재고':r['stock'],'변경 재고':r['stock'],'삭제':False} for r in mapped])
+        '추가금액':r['price'],'현재 재고':r['stock'],'변경 재고':r['stock']} for r in mapped])
     if stock_only:
-        df=df.drop(columns=['삭제','추가금액'])
+        df=df.drop(columns=['추가금액'])
     else:
-        st.caption('삭제는 체크 후 적용합니다. 옵션명 변경·삭제 전에 대상 옵션의 재고를 0으로 적용하고 다시 불러오세요.')
-    edited=st.data_editor(df,hide_index=True,disabled=[c for c in df.columns if c not in (('변경 재고',) if stock_only else ('옵션명','변경 재고','삭제'))],num_rows='fixed',
-        column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True),
-            '삭제':st.column_config.CheckboxColumn('삭제',default=False)},key='market_sales_edit_'+key,use_container_width=True)
+        st.caption('행 왼쪽 체크박스로 선택한 뒤 표 상단 삭제 버튼을 사용하세요. 옵션명 변경·삭제 전 재고를 0으로 적용하고 다시 불러오세요. 신규 행은 아래 상품 추가에서 입력하세요.')
+    editor_key='market_sales_edit_'+key+'_v2'
+    edited=st.data_editor(df,hide_index=True,disabled=[c for c in df.columns if c not in (('변경 재고',) if stock_only else ('옵션명','변경 재고'))],num_rows='fixed' if stock_only else 'dynamic',
+        column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True)},key=editor_key,use_container_width=True)
+    # Streamlit's original positional deltas preserve the option-ID binding after deleting rows.
+    state=st.session_state.get(editor_key,{})
+    try: edits=market_sales.editor_edits(df.to_dict('records'),state)
+    except ValueError as e: st.warning(str(e)); return
     additions=pd.DataFrame(columns=['신규 옵션명','추가금액'])
     if not stock_only:
         with st.expander('➕ 상품 추가',expanded=False):
@@ -517,7 +636,7 @@ def render_stock(cfg,a):
                 num_rows='dynamic',hide_index=True,use_container_width=True,key='market_sales_add_'+key,
                 column_config={'추가금액':st.column_config.NumberColumn(step=1,default=0)})
     try:
-        plan=market_sales.plan(selected,edited.to_dict('records'),additions.to_dict('records'),matcher)
+        plan=market_sales.plan(selected,edits,additions.to_dict('records'),matcher)
     except ValueError as e:
         st.warning(str(e)); return
     if not plan['changes']: return

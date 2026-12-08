@@ -122,7 +122,8 @@ def validate_config(data):
             'catalog_updated_at':str(data.get('catalog_updated_at') or ''),
             'catalog_snapshot': validate_snapshot(data.get('catalog_snapshot', oo)),
             'catalog_history': validate_history(data.get('catalog_history', [])),
-            'rule_refs': validate_refs(data.get('rule_refs',{}),rr,ww)}
+            'rule_refs': validate_refs(data.get('rule_refs',{}),rr,ww),
+            **({'pricing':data['pricing']} if isinstance(data.get('pricing'),dict) else {})}
 
 
 def option_fields(value):

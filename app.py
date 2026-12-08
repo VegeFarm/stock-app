@@ -2727,6 +2727,12 @@ def combined_order_summary():
     small = st.session_state.get("market_summary")
     if normal is None and small is None:
         return None, []
+    # No market order (including unmatched rows): use the original normal summary.
+    bad = st.session_state.get("market_order_issues")
+    if (small is None or small.empty) and (bad is None or bad.empty) and normal is not None:
+        result = normal.copy()
+        result.attrs["market_box_names"] = set()
+        return result, []
     issues = []
     cfg = market.load_config()
     small = small.copy() if small is not None else pd.DataFrame(columns=["제품명", "구분", "수량"])

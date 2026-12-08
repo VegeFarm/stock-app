@@ -106,3 +106,16 @@ def export_excel(ws,header,rows,edit_plan):
 
 def push_structure(plan):
     return market.relay_call('/naver/market/options/structure', {k:plan[k] for k in ('product','expected','desired')})
+
+
+def editor_edits(original, state):
+    """Translate Streamlit original-row deltas before any row deletion shifts positions."""
+    deleted={int(i) for i in state.get('deleted_rows',[])}
+    edited=state.get('edited_rows',{})
+    if not deleted.issubset(range(len(original))): raise ValueError('선택 행이 변경되었습니다. 다시 불러오세요.')
+    if state.get('added_rows'): raise ValueError('신규 옵션은 아래 상품 추가 표에서 입력하세요. 위 표에서 추가한 행은 삭제해 주세요.')
+    out=[]
+    for i,row in enumerate(original):
+        delta=edited.get(i,edited.get(str(i),{}))
+        out.append({**row,**{k:v for k,v in delta.items() if k in ('옵션명','변경 재고')},'삭제':i in deleted})
+    return out
