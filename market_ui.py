@@ -22,17 +22,39 @@ def _save(cfg):
     st.rerun()
 
 
+MARKET_PAGES = [
+    ('📄 주문 출력', '주문 출력'),
+    ('📦 재고관리', '재고관리'),
+    ('⚙️ 재고 배분 규칙', '재고 배분 규칙'),
+    ('⚖️ 중량 환산규칙', '중량 환산규칙'),
+    ('🔗 카테고리 연동', '카테고리 연동'),
+    ('📁 설정 백업/복원', '설정 백업/복원'),
+]
+
+
+def render_market_navigation():
+    # Only shown inside the market page, like bulk stock's internal menu.
+    names = [name for _, name in MARKET_PAGES]
+    current = st.session_state.get('market_page', '주문 출력')
+    if current not in names:
+        current = '주문 출력'
+    numbers = '①②③④⑤⑥'
+    st.sidebar.title('메뉴')
+    with st.sidebar.expander('📂 펼쳐보기', expanded=False):
+        selected = st.radio(
+            '이동', names, index=names.index(current),
+            format_func=lambda name: f'{numbers[names.index(name)]} {name}',
+            key='market_nav_radio',
+        )
+    st.session_state['market_page'] = selected
+    return selected
+
+
 def render_market_page(app):
+    page = render_market_navigation()
     st.title('🛒 천원의 장보기')
-    pages=['주문 출력','재고관리','재고 배분 규칙','중량 환산규칙','카테고리 연동','설정 백업/복원']
-    with st.sidebar:
-        st.markdown('### 🛒 천원의 장보기 메뉴')
-        for name in pages:
-            if st.button(name,key='market_nav_'+name,use_container_width=True):
-                st.session_state['market_page']=name
-                st.rerun()
-    page=st.session_state.get('market_page','주문 출력')
-    st.subheader(page)
+    if page != '주문 출력':
+        st.subheader(page)
     if page=='주문 출력':
         render_outputs(app); return
     try:
@@ -47,6 +69,8 @@ def render_market_page(app):
 
 
 def render_outputs(a):
+    st.caption('제품별 집계 + 수취인별 PDF + 스티커용지 PDF + 컬리주문_등록양식 자동작성')
+    st.markdown('---')
     base=st.session_state.get('market_base')
     summary=st.session_state.get('market_summary')
     if base is None or summary is None:
@@ -54,36 +78,80 @@ def render_outputs(a):
         return
     st.caption('연동 주문 엑셀: '+st.session_state.get('orders_source_name',''))
     if base.empty or summary.empty:
-        st.info('천원의 장보기 주문이 없습니다.'); return
-    st.write(f'천원의 장보기 상품주문 행: {len(base)}건 · 배송유형: 자동')
-    bad=st.session_state.get('market_order_issues')
-    if bad is not None and not bad.empty:
-        st.warning('상품명 매칭 또는 규격 확인 필요'); st.dataframe(bad,hide_index=True)
-    with st.expander('제품별 개수',expanded=False): st.dataframe(summary,hide_index=True,use_container_width=True)
+        st.info('천원의 장보기 주문이 없습니다.')
+        return
+    st.caption(f'천원의 장보기 상품주문 행: {len(base)}건 · 배송유형: 자동')
+    with st.expander('✅ 결과 (제품명 / 구분 / 수량)',expanded=False):
+        st.dataframe(summary,use_container_width=True,height=520)
+    with st.expander('⚠️ 미매칭/누락 행 (규칙 추가용)',expanded=False):
+        bad=st.session_state.get('market_order_issues')
+        if bad is not None:
+            st.dataframe(bad.head(300),use_container_width=True)
     st.download_button('⬇️ 제품별 개수 PDF 다운로드',a['build_summary_pdf'](summary),'천원의장보기_제품별개수.pdf','application/pdf',use_container_width=True)
-    excluded=set(a['load_sticker_exclude']())
-    stickers=[]
+
+    st.markdown('---')
+    st.subheader('🏷️ 스티커용지 PDF')
+    # Keep the existing common exclusion list; no separate rule storage.
+    saved=list(a['load_sticker_exclude']() or [])
+    products=sorted({str(p).strip() for p in summary['제품명'].dropna() if str(p).strip()})
+    # Separate widget keys prevent clashes with the normal order page.
+    k='market_sticker_exclude_editor'; k_extra='market_sticker_exclude_extra'
+    if k not in st.session_state:
+        st.session_state[k]=[p for p in saved if p in products]
+    else:
+        st.session_state[k]=[p for p in st.session_state[k] if p in products]
+    if k_extra not in st.session_state:
+        st.session_state[k_extra]=','.join(p for p in saved if p not in products)
+    with st.expander('🚫 스티커로 출력하지 않을 상품 설정',expanded=False):
+        st.caption('기존 일반상품 화면과 동일한 제외목록을 사용합니다. 저장하면 양쪽에 적용됩니다.')
+        st.multiselect('제외할 상품 (현재 주문에 존재하는 상품)',products,key=k)
+        st.text_input('추가 제외 (옵션에 없는 상품 · 쉼표로 여러개 입력 · 정확히 일치)',key=k_extra,placeholder='예: 고수,딜')
+        if st.button('💾 제외목록 저장',key='market_sticker_exclude_save',use_container_width=True):
+            extra=[a['normalize_text'](p) for p in (st.session_state.get(k_extra) or '').split(',') if a['normalize_text'](p)]
+            saved=list(dict.fromkeys(list(st.session_state.get(k) or [])+extra))
+            a['save_sticker_exclude'](saved)
+            st.session_state['sticker_exclude_products']=saved
+            for key in ('sticker_exclude_products_editor','sticker_exclude_products_extra'):
+                st.session_state.pop(key,None)
+            st.success('저장되었습니다. 일반상품에도 동일하게 적용됩니다.')
+        st.write('현재 저장된 값:',', '.join(saved) or '없음')
+    excluded=set(saved); excluded_count=0; stickers=[]
     for _,r in summary.iterrows():
-        name=str(r['제품명']); spec=str(r['구분']); qty=a['_as_int_qty'](r['수량'])
-        if name not in excluded and qty>0: stickers.extend([name+(spec if spec not in ('','-','nan','None') else '')]*qty)
-    if stickers: st.download_button('⬇️ 스티커용지 PDF 다운로드',a['build_sticker_pdf'](sorted(stickers)),'천원의장보기_스티커용지.pdf','application/pdf',use_container_width=True)
-    else: st.info('출력할 스티커가 없습니다.')
+        name=str(r['제품명']).strip(); spec=str(r['구분']).strip(); qty=a['_as_int_qty'](r['수량'])
+        if qty<=0: continue
+        if name in excluded:
+            excluded_count+=qty
+        else:
+            stickers.extend([name+(spec if spec not in ('','-','nan','None') else '')]*qty)
+    st.caption(f"총 {len(stickers)}개 · 페이지당 65칸 · 글자 {a['STICKER_FONT_SIZE']}pt · 용지 21×29.5cm · 여백 L/R0.4 T1.1 B1.0cm · 라벨 3.82×2.11cm · 가로간격 0.3cm(자동보정) (제외 {excluded_count}개)")
+    if stickers:
+        st.download_button('⬇️ 스티커용지 PDF 다운로드',a['build_sticker_pdf'](sorted(stickers)),'천원의장보기_스티커용지.pdf','application/pdf',use_container_width=True)
+    else:
+        st.info('출력할 스티커가 없습니다.')
+
+    st.markdown('---')
+    st.subheader('📄 수취인별 출력 ( 자동 )')
     entries=[]; tc_rows=[]
     for _,g in base.groupby(['구매자명','수취인명','통합배송지'],sort=False,dropna=False):
         group_summary=a['order_summary'](g,st.session_state.get('market_bundle_units',[]),st.session_state.get('excel_default_unit','개'))
-        items=', '.join(f"{r['제품명']}/{r['구분'] or '-'} {r['수량']}" for _,r in group_summary.iterrows())
+        items=', '.join(f"{r['제품명']}/{r['구분'] or '-'} {a['fmt_qty'](r['수량'])}" for _,r in group_summary.iterrows())
         r=g.iloc[0]; recv=str(r['수취인명']).strip(); entries.append({'수취인명':recv,'items_line':items,'그룹배송구분':'자동'})
         def first(col):
             for v in g[col]:
                 if pd.notna(v) and str(v).strip(): return str(v).strip()
             return ''
         tc_rows.append({'판매처주문번호':'','배송예정일':st.session_state['market_req_day'],'주문자':a['_limit_tc_name_20'](r['구매자명']),'수령자':a['_limit_tc_name_20'](recv),'수령자도로명주소':first('통합배송지'),'수령자연락처':first('수취인연락처'),'출입방법상세설명':a['_clean_access_message'](first('배송메세지')),'상품명':market.MARKET_LABEL,'배송유형':'자동','그룹배송구분':'자동'})
-    st.caption(f'수취인별 배송 그룹: {len(entries)}건')
+    st.write(f'자동배송: {len(entries)}명')
     st.download_button('⬇️ 수취인별 PDF 다운로드',a['build_recipient_pdf'](entries,footer_prefix='천원의 장보기'),'천원의장보기_수취인별.pdf','application/pdf',use_container_width=True)
+
+    st.markdown('---')
+    st.subheader('🧾 컬리주문_등록양식 ( 자동 )')
     template=a['TC_TEMPLATE_DEFAULT_PATH']
     if template.exists():
-        st.download_button('⬇️ 컬리주문_등록양식 엑셀 다운로드',a['build_tc_excel_bytes'](template.read_bytes(),tc_rows),'천원의장보기_송장.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',use_container_width=True)
-    else: st.error('기존 컬리주문_등록양식.xlsx 파일을 확인하세요.')
+        st.write(f'자동배송 행: {len(tc_rows)} (배송유형: 자동)')
+        st.download_button('⬇️ 컬리주문_등록양식(자동) 엑셀 다운로드',a['build_tc_excel_bytes'](template.read_bytes(),tc_rows),'천원의장보기_송장.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',use_container_width=True)
+    else:
+        st.error('기존 컬리주문_등록양식.xlsx 파일을 확인하세요.')
 
 
 def render_categories(cfg,a):
@@ -150,6 +218,9 @@ def render_weights(cfg,a):
 
 def render_stock(cfg):
     st.caption('카테고리별 옵션 재고를 수정합니다. 직접 수정은 일반상품에 영향을 주지 않습니다. 실제 보유량 확인 후 반영하세요.')
+    if not cfg['categories']:
+        st.info('카테고리 연동 메뉴에서 상품번호를 먼저 등록하고 저장해 주세요.')
+        return
     mode=st.radio('재고 수정 방식',['네이버 API','엑셀 수정양식'],horizontal=True,key='market_stock_mode')
     if mode=='네이버 API':
         if st.button('현재 재고 불러오기'):
@@ -168,7 +239,9 @@ def render_stock(cfg):
             rows,_=market.excel_options(ws,header,cfg)
         finally: wb.close()
     df=pd.DataFrame([{'카테고리':r['category'],'상품번호':r['product'],'옵션번호':r['id'],'옵션명':r['label'],'현재 재고':r['stock'],'변경 재고':r['stock']} for r in rows])
-    if df.empty: return
+    if df.empty:
+        st.warning('등록된 상품번호와 일치하는 옵션이 없습니다. 상품번호와 엑셀을 확인해 주세요.')
+        return
     edited=st.data_editor(df,hide_index=True,disabled=[c for c in df.columns if c!='변경 재고'],column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True)},key=f"market_stock_editor_{mode}_{st.session_state.get('market_stock_revision',0)}",use_container_width=True)
     absolute={}
     for _,r in edited.iterrows():

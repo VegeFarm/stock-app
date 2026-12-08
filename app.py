@@ -2574,6 +2574,11 @@ with st.sidebar:
     if st.button("🧾 제품별 합계", use_container_width=True):
         st.session_state["page"] = "product_totals"
         st.rerun()
+    if st.button("🛒 천원의 장보기", use_container_width=True):
+        st.session_state["page"] = "market"
+        st.session_state["market_page"] = "주문 출력"
+        st.session_state.pop("market_nav_radio", None)
+        st.rerun()
     if st.button("📦 재고관리", use_container_width=True):
         st.session_state["page"] = "inventory"
         st.rerun()
@@ -2585,10 +2590,6 @@ with st.sidebar:
         st.rerun()
     if st.button("🧰 재고일괄변경", use_container_width=True):
         st.session_state["page"] = "bulk_stock"
-        st.rerun()
-    if st.button("🛒 천원의 장보기", use_container_width=True):
-        st.session_state["page"] = "market"
-        st.session_state["market_page"] = "주문 출력"
         st.rerun()
     if st.button("💰 매출계산", use_container_width=True):
         st.session_state["page"] = "sales_calc"
