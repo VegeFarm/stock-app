@@ -134,7 +134,7 @@ def legacy_weight(rule,record):
         return {'unit':'팩','grams':500}
     return None
 
-def select_reference(candidates, target, rule, conversion):
+def select_reference(candidates, target, rule):
     if not candidates: raise ValueError('기준 일반상품 없음 (제외 목록 또는 상품명 매칭 확인)')
     parsed=[]
     for c in candidates:
@@ -143,11 +143,20 @@ def select_reference(candidates, target, rule, conversion):
         parsed.append((c,u,n,ranged))
     units={u for _,u,_,_ in parsed}
     if target is None:
-        target=next(iter(units)) if len(units)==1 else (market.weight_target(conversion) if conversion else 'g')
+        target=next(iter(units)) if len(units)==1 else 'g'
     choices=[]
     for c,u,n,ranged in parsed:
-        try: comparable=market.convert_amount(n,u,target,conversion or legacy_weight(rule,c))
-        except (ValueError,ArithmeticError,KeyError): raise ValueError('일반상품 단위 환산규칙 확인 필요: '+c['title'])
+        if u==target:
+            comparable=n
+        else:
+            # Keep only the previously confirmed mushroom pricing exception.
+            known=legacy_weight(rule,c)
+            if known and (u,target)==('팩','g'):
+                comparable=n*dec(known['grams'])
+            elif known and (u,target)==('g','팩'):
+                comparable=n/dec(known['grams'])
+            else:
+                raise ValueError('일반상품 판매 단위가 달라 자동 비교 불가: '+c['title'])
         choices.append((comparable,c,u,n,ranged))
     smallest=min(v[0] for v in choices)
     same=[v for v in choices if v[0]==smallest]
@@ -157,7 +166,7 @@ def select_reference(candidates, target, rule, conversion):
     # Same quantity: highest listed selling price. Product ID breaks exact ties deterministically.
     return sorted(same,key=lambda v:(-v[1]['price'],v[1]['product']))[0]
 
-def calculate(rows,normal,parents,pricing,matcher,weights=None):
+def calculate(rows,normal,parents,pricing,matcher):
     conf=validate(pricing); settings=conf['settings']; rate=shipping_rate(settings); results=[]
     # Index once per calculation; stock zero is deliberately not a filter.
     excluded=set(conf['excluded']); by_name=defaultdict(list)
@@ -165,7 +174,6 @@ def calculate(rows,normal,parents,pricing,matcher,weights=None):
         if c['product'] in excluded: continue
         display,matched,_=market.market_match(c['title'],matcher)
         if matched: by_name[norm(display)].append(c)
-    weights=weights or {}
     for o in rows:
         p=str(o['product']); base=parents.get(p); cur=base+o['price'] if base is not None else None
         display,matched,_=market.market_match(o['label'],matcher)
@@ -178,7 +186,7 @@ def calculate(rows,normal,parents,pricing,matcher,weights=None):
             if rule and method!='proportional' and (unit,qty)!=(rule['unit'],dec(rule['qty'])): raise ValueError('장보기 판매 규격 불일치 — 가격책정 규칙 확인')
             amount=dec(rule['amount']) if rule else qty
             target='g' if method=='weight' else (None if method=='ratio' else unit)
-            n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule,weights.get(display))
+            n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule)
             price=dec(c['price'])
             row.update(reference=c['title'],reference_id=c['product'],reference_spec=f'{base_qty:f}{base_unit}',reference_price=c['price'])
             if method=='weight': equivalent=price/n*amount

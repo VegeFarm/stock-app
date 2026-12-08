@@ -2539,22 +2539,19 @@ def compute_product_totals_from_summary(
     """
     items = summary_to_items(summary_df, default_unit=default_unit)
     agg = aggregate(items)
-    # Legacy general aggregate does not parse 박스; enable it only for market-linked
-    # products with an explicitly confirmed box conversion. Other products unchanged.
-    for product,spec,qty in items:
-        if product in summary_df.attrs.get('market_box_names',set()):
-            try:
-                unit,amount=market.spec_amount(spec)
-                if unit=='박스':
-                    agg[product]['counts']['박스']+=float(amount)*qty
-                    agg[product]['unknown'].pop(spec,None)
-            except ValueError: pass
+    # Use explicit parsed quantities for market-linked products (including 박스).
+    # General-only products retain the original aggregation logic.
+    for product, totals in summary_df.attrs.get('market_explicit_totals', {}).items():
+        if product in agg:
+            agg[product] = {"grams": totals.get("g", 0.0), "bunch": totals.get("단", 0.0),
+                            "counts": {u: v for u, v in totals.items() if u not in ("g", "단")}, "unknown": {}}
+    separate = summary_df.attrs.get('market_separate_totals', {})
 
     rows = []
     for product in sorted(agg.keys()):  # 가나다순: 일반상품·장보기 합산 후 최종 정렬
         rows.append({
             "제품명": product,
-            "합계": format_total_custom(
+            "합계": separate[product] if product in separate else format_total_custom(
                 product, agg[product],
                 pack_rules, box_rules, ea_rules,
                 allow_decimal_pack=allow_decimal_pack,
@@ -2731,57 +2728,41 @@ def combined_order_summary():
     bad = st.session_state.get("market_order_issues")
     if (small is None or small.empty) and (bad is None or bad.empty) and normal is not None:
         result = normal.copy()
-        result.attrs["market_box_names"] = set()
+        result.attrs.pop("market_explicit_totals", None)
+        result.attrs.pop("market_separate_totals", None)
         return result, []
     issues = []
-    cfg = market.load_config()
     small = small.copy() if small is not None else pd.DataFrame(columns=["제품명", "구분", "수량"])
-    # Only market quantities are converted. Preserve general orders and their expression rules.
-    normal_units = defaultdict(set)
-    if not small.empty:
-        small["수량"]=pd.to_numeric(small["수량"],errors="coerce").astype(float)
     if normal is not None and not small.empty:
         normal = st.session_state.get("market_normal_summary", normal)
-        for name,spec,qty in summary_to_items(normal,st.session_state.get("excel_default_unit","개")):
-            try: normal_units[name].add(market.spec_amount(spec)[0])
-            except ValueError: normal_units[name].add('unknown')
-    box_names=set()
-    for i, row in small.iterrows():
-        name, spec = str(row["제품명"]), str(row["구분"])
-        weight = cfg["weights"].get(name)
-        try:
-            if market.spec_amount(spec)[0]=='박스' and normal_units[name].issubset({'박스'}): box_names.add(name)
-        except ValueError: pass
-        if weight:
-            try:
-                unit,amount=market.spec_amount(spec)
-                observed=normal_units[name]
-                if len(observed)>1 or 'unknown' in observed:
-                    raise ValueError('일반 주문의 합계 단위 혼용 — 확인 필요')
-                target=next(iter(observed)) if observed else weight.get('summary_unit',market.weight_target(weight))
-                if unit not in (weight['unit'],market.weight_target(weight)):
-                    raise ValueError('현재 판매 단위와 단위 환산규칙 불일치')
-                amount=market.convert_amount(amount,unit,target,weight)
-                # Existing count parser accepts integral specs only; use 1 unit × fractional quantity.
-                small.at[i,"구분"]=f"1{target}"
-                small.at[i,"수량"]=float(amount)*float(row["수량"])
-                if target=='박스': box_names.add(name)
-            except (ValueError,ArithmeticError,TypeError) as e:
-                issues.append(f"{name}: {e}")
     frames = [x for x in (normal, small) if x is not None and not x.empty]
     combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["제품명", "구분", "수량"])
-    combined.attrs["market_box_names"]=box_names
-    # A mixed count/weight product must not silently lose the second component in legacy stock registration.
-    units = defaultdict(set)
+    # Never infer a conversion between different sale units. Same-unit orders
+    # still aggregate together; kg/g are normalized by the explicit spec parser.
+    names = set(small["제품명"])
+    quantities = defaultdict(lambda: defaultdict(float))
+    unknown = defaultdict(lambda: defaultdict(float))
     for name, spec, qty in summary_to_items(combined, st.session_state.get("excel_default_unit", "개")):
+        if name not in names:
+            continue
         try:
-            unit, _ = market.spec_amount(spec)
-            units[name].add(unit)
+            unit, amount = market.spec_amount(spec)
+            quantities[name][unit] += float(amount) * qty
         except ValueError:
-            pass  # legacy unusual normal specs are kept as-is
-    for name in set(small["제품명"]):
-        if len(units[name]) > 1:
-            issues.append(f"{name}: 중량과 개수 혼용 — 장보기 단위 환산규칙 확인")
+            unknown[name][spec] += qty
+    separate = {}
+    for name in sorted(names):
+        totals = quantities[name]
+        if len(totals) > 1 or unknown[name]:
+            if len(totals) > 1:
+                issues.append(f"{name}: 판매 단위 혼용 — 단위별 수량 확인 필요")
+            if unknown[name]:
+                issues.append(f"{name}: 판매 규격 확인 필요")
+            parts = [f"{value:g}{unit}" for unit, value in sorted(totals.items())]
+            parts += [f"{spec} × {value:g}" for spec, value in sorted(unknown[name].items())]
+            separate[name] = " + ".join(parts)
+    combined.attrs["market_explicit_totals"] = {name: dict(values) for name, values in quantities.items()}
+    combined.attrs["market_separate_totals"] = separate
     bad = st.session_state.get("market_order_issues")
     if bad is not None and not bad.empty:
         issues.append("장보기 미매칭/규격 누락: " + ", ".join(bad["상품명"].astype(str).unique()))
@@ -2942,7 +2923,7 @@ def render_excel_results_page():
     # Market-only variant parsing also understands 박스 and spaces in explicit specs.
     for idx in work.index[work["장보기"]]:
         _,_,spec=market.option_fields(work.at[idx,"상품명"])
-        if spec!='확인 필요': work.at[idx,"구분"]=spec
+        work.at[idx,"구분"] = spec if spec != '확인 필요' else ''
 
     # Local, bounded cache: reuse repeated product names only within this upload.
     # Rules are rebuilt every run so edits always take effect on the next processing.
@@ -4123,7 +4104,7 @@ elif page == "reship":
     render_reship_page()
 elif page == "bulk_stock":
     from stock import render_bulk_stock_page
-    render_bulk_stock_page(build_mapping_matcher(load_mapping_rules()))
+    render_bulk_stock_page()
 elif page == "market":
     from market_ui import render_market_page
     render_market_page(globals())
