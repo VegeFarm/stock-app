@@ -98,7 +98,7 @@ MARKET_PAGES = [
     ('📄 주문 출력', '주문 출력'),
     ('📦 재고관리', '재고관리'),
     ('⚙️ 재고 배분 규칙', '재고 배분 규칙'),
-    ('⚖️ 중량 환산규칙', '중량 환산규칙'),
+    ('⚖️ 단위 환산규칙', '단위 환산규칙'),
     ('📋 상품목록 관리', '상품목록 관리'),
     ('📁 설정 백업/복원', '설정 백업/복원'),
 ]
@@ -108,6 +108,8 @@ def render_market_navigation():
     # Only shown inside the market page, like bulk stock's internal menu.
     names = [name for _, name in MARKET_PAGES]
     current = st.session_state.get('market_page', '주문 출력')
+    if current == '중량 환산규칙':
+        current = '단위 환산규칙'
     if current == '카테고리 연동':
         current = '상품목록 관리'
     if st.session_state.get('market_nav_radio') not in names:
@@ -135,13 +137,13 @@ def render_market_page(app):
         render_outputs(app); return
     try:
         cfg=market.load_config()
-        if page in ('상품목록 관리','재고 배분 규칙','중량 환산규칙'):
+        if page in ('상품목록 관리','재고 배분 규칙','단위 환산규칙'):
             items,matcher=_catalog(cfg,app)
             baseline=market.catalog_items({'options':cfg['catalog_snapshot']},matcher) if cfg['catalog_snapshot'] else items
             if market.seed_rule_refs(cfg,baseline,_stock_config(),matcher): market.save_config(cfg)
         if page=='상품목록 관리': render_categories(cfg,app)
         elif page=='재고 배분 규칙': render_ratios(cfg,app)
-        elif page=='중량 환산규칙': render_weights(cfg,app)
+        elif page=='단위 환산규칙': render_weights(cfg,app)
         elif page=='재고관리': render_stock(cfg,app)
         else: render_backup(cfg)
     except Exception as e:
@@ -353,41 +355,39 @@ def render_ratios(cfg,a):
 
 
 def _render_unit_comparison(cfg,a,items,matcher,stock_cfg):
-    # Only persisted general rules, not unsaved edits on a different page.
     mapping_rules=a['load_mapping_rules']()
     expressions=a['parse_rules'](a['load_rules_text']())
     comparison=market.cached_sale_unit_comparison(cfg,stock_cfg,mapping_rules,matcher,expressions)
-    needed=[r for r in comparison if r['status']=='needed' and
-            cfg['weights'].get(r['name'],{}).get('unit')!=r['unit']]
+    def covered(r):
+        w=cfg['weights'].get(r['name'])
+        return bool(w and {w['unit'],market.weight_target(w)}=={r['unit'],r['target']})
+    needed=[r for r in comparison if r['status']=='needed' and not covered(r)]
     unknown=[r for r in comparison if r['status']=='unknown']
-    st.markdown('#### ⚠️ 중량 환산규칙 설정 필요')
-    st.caption('저장된 일반상품 MAP/MUL 판매 규격과 장보기 규격을 비교합니다. PACK/BOX/EA는 참고 중량이며 자동으로 적용하지 않습니다.')
+    st.markdown('#### ⚠️ 단위 환산규칙 설정 필요')
+    st.caption('일반상품 MAP/MUL 규격과 장보기 규격을 비교합니다. 제품별 합계 표현 규칙(PACK/BOX/EA)의 환산값은 추천값으로만 표시하며 직접 확인 후 저장합니다.')
     if needed:
-        st.caption(f'{len(needed)}종 · 1통/1개/1팩 등 단위당 g을 입력하세요. 빈칸은 저장하지 않습니다.')
-        # A form prevents each numeric input from triggering a separate rerun.
-        import hashlib
+        import hashlib,math
         revision=hashlib.sha256(json.dumps(needed,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:16]
         with st.form('market_weight_bulk_form_'+revision):
             data=pd.DataFrame([{'상품명':r['name'],'일반상품 규격':', '.join(r['normal_specs']),
-                '장보기 규격':', '.join(r['market_specs']),'환산 단위':'1'+r['unit'],
-                '일반 환산 참고':r['hint'],'단위당 중량(g)':None} for r in needed])
-            data['단위당 중량(g)']=pd.to_numeric(data['단위당 중량(g)'],errors='coerce')
+                '장보기 규격':', '.join(r['market_specs']),'기준 단위':'1'+r['unit'],'환산 단위':r['target'],
+                '표현 규칙 참고':r['hint'],'추천값':r['suggested'],'환산 수량':None} for r in needed])
+            data['환산 수량']=pd.to_numeric(data['환산 수량'],errors='coerce')
             edited=st.data_editor(data,hide_index=True,use_container_width=True,
-                disabled=[c for c in data.columns if c!='단위당 중량(g)'],
-                column_config={'단위당 중량(g)':st.column_config.NumberColumn(min_value=0.01,step=0.01)},
+                disabled=[c for c in data.columns if c!='환산 수량'],
+                column_config={'환산 수량':st.column_config.NumberColumn(min_value=0.000001,format='%.6f')},
                 key='market_weight_bulk_editor_'+revision)
             submitted=st.form_submit_button('💾 환산규칙 저장',use_container_width=True)
         if submitted:
-            import math
             updates={}
             for idx,r in enumerate(needed):
-                v=edited.iloc[idx]['단위당 중량(g)']
+                v=edited.iloc[idx]['환산 수량']
                 if pd.isna(v): continue
                 v=float(v)
                 if not math.isfinite(v) or v<=0:
-                    st.error('단위당 중량은 0보다 큰 숫자여야 합니다.'); return
-                updates[r['name']]={'unit':r['unit'],'grams':v}
-            if not updates: st.info('입력한 중량이 없습니다.')
+                    st.error('환산 수량은 0보다 큰 숫자여야 합니다.'); return comparison
+                updates[r['name']]={'unit':r['unit'],'target':r['target'],'factor':v,'summary_unit':r['normal_unit']}
+            if not updates: st.info('입력한 환산 수량이 없습니다.')
             else:
                 groups=market.catalog_groups(items)
                 for name,value in updates.items():
@@ -395,52 +395,61 @@ def _render_unit_comparison(cfg,a,items,matcher,stock_cfg):
                     market.remember_rule(cfg,'weights',name,groups[('mapped',name)])
                 _save(cfg)
     else: st.info('자동 확인된 미설정 환산규칙이 없습니다.')
-    if unknown:
-        with st.expander(f'⚠️ 규격 확인 필요 ({len(unknown)}종)',expanded=False):
-            st.caption('일반상품 규격이 없거나 불명확한 경우입니다. 임의의 중량을 적용하지 않습니다. 아래 검색에서 개별 설정할 수 있습니다.')
-            st.dataframe(pd.DataFrame([{'상품명':r['name'],'일반상품 규격':', '.join(r['normal_specs']) or '확인 필요',
-                '장보기 규격':', '.join(r['market_specs']),'확인 내용':r['reason'],'일반 환산 참고':r['hint']} for r in unknown]),hide_index=True,use_container_width=True)
+    links=market.rule_links(items,stock_cfg,matcher)
+    active_names={r['display'] for base,rows in links['ratios'].items() if base in cfg['ratios'] for r in rows}
+    active_names.update(cfg['ratios'])
+    for title,subset in [('⚠️ 재고 배분 대상 — 규격 확인 필요',[r for r in unknown if r['name'] in active_names or r['base'] in cfg['ratios']]),
+                         ('📋 참고용 — 규격 확인 필요',[r for r in unknown if r['name'] not in active_names and r['base'] not in cfg['ratios']])]:
+        if subset:
+            with st.expander(f'{title} ({len(subset)}종)',expanded=False):
+                st.caption('실제 판매 규격을 확인한 뒤 아래 검색에서 직접 설정할 수 있습니다. 표현 규칙만으로 판매 규격을 단정하지 않습니다.')
+                st.dataframe(pd.DataFrame([{'상품명':r['name'],'일반상품 규격':', '.join(r['normal_specs']) or '확인 필요',
+                    '장보기 규격':', '.join(r['market_specs']),'확인 내용':r['reason'],'표현 규칙 참고':r['hint']} for r in subset]),hide_index=True,use_container_width=True)
     st.markdown('---')
+    return comparison
 
 
 def render_weights(cfg,a):
-    st.caption('천원의 장보기 전용. 판매 단위는 그대로 출력하고 제품별 합계와 재고 배분에서만 환산합니다.')
+    st.caption('천원의 장보기 전용. 포장 출력은 기존 판매 단위 그대로, 합계와 배분에서만 양방향 환산합니다. 한 상품당 1개 단위 관계를 설정할 수 있습니다.')
     items,matcher=_catalog(cfg,a)
     stock_cfg=_stock_config()
     issues={r['key']:r['확인 내용'] for r in market.rule_issues(cfg,items,stock_cfg,matcher) if r['kind']=='weights'}
-    _render_unit_comparison(cfg,a,items,matcher,stock_cfg)
+    comparison={r['name']:r for r in _render_unit_comparison(cfg,a,items,matcher,stock_cfg)}
     chosen,rows=_catalog_select(items,'market_weight_catalog_select')
-    units=['통','개','팩','봉','단','박스']
+    units=list(market.UNITS)
     if rows:
         name=rows[0]['display']
         if not rows[0]['matched']:
-            st.warning('기존 상품명 매칭 규칙 미연결 — 매칭 규칙을 먼저 확인하세요.')
+            st.warning('기존 상품명 매칭 규칙 미연결 — 원본 옵션명: '+', '.join(r['label'] for r in rows))
         else:
-            sale_units=[]
-            for r in rows:
-                try:
-                    u,_=market.spec_amount(r['label'])
-                    if u in units and u not in sale_units: sale_units.append(u)
-                except ValueError: pass
-            saved=cfg['weights'].get(name)
-            if name in issues: st.warning(issues[name]+' — 현재 규격을 확인한 뒤 다시 저장하거나 불필요하면 삭제하세요.')
-            if not sale_units and not saved:
-                st.info('중량으로 판매하는 상품에는 별도 환산규칙이 필요하지 않습니다.')
-            else:
-                opts=list(dict.fromkeys(sale_units+([saved['unit']] if saved else [])))
-                st.caption(f'연결 상품: {name} · 판매 규격: '+', '.join(dict.fromkeys(r['spec'] for r in rows)))
-                with st.form(f'market_weight_form_{name}'):
-                    unit=st.selectbox('1단위',opts,index=opts.index(saved['unit']) if saved else 0)
-                    grams=st.number_input('단위당 중량(g)',min_value=0.01,value=float(saved['grams']) if saved else 100.0)
-                    if st.form_submit_button('환산규칙 저장'):
-                        cfg['weights'][name]={'unit':unit,'grams':grams}; market.remember_rule(cfg,'weights',name,rows); _save(cfg)
-                if st.button('선택 상품 환산규칙 삭제',disabled=not saved,key=f'market_weight_delete_{name}'):
-                    cfg['weights'].pop(name,None); market.remember_rule(cfg,'weights',name,None); _save(cfg)
+            saved=cfg['weights'].get(name); info=comparison.get(name,{})
+            if name in issues: st.warning(issues[name]+' — 현재 규격 확인 후 다시 저장하거나 삭제하세요.')
+            st.caption(f'연결 상품: {name} · 장보기 규격: '+', '.join(dict.fromkeys(r['spec'] for r in rows)))
+            if info.get('hint'): st.caption('기존 표현 규칙 참고: '+info['hint'])
+            default_u=saved['unit'] if saved else (info.get('unit') or '통')
+            default_v=market.weight_target(saved) if saved else (info.get('target') or 'g')
+            with st.form(f'market_unit_form_{name}'):
+                c1,c2,c3=st.columns(3)
+                u=c1.selectbox('기준 1단위',units,index=units.index(default_u))
+                factor=c2.number_input('환산 수량',min_value=0.000001,value=float(market.weight_factor(saved)) if saved else None,format='%.6f')
+                v=c3.selectbox('환산 단위',units,index=units.index(default_v))
+                # The usual summary target is the actual general sale unit, or legacy g.
+                summary_default=(saved.get('summary_unit',market.weight_target(saved)) if saved else (info.get('normal_unit') or default_v))
+                summary=st.selectbox('일반 주문이 없을 때 합계 기준 단위',units,index=units.index(summary_default))
+                if st.form_submit_button('환산규칙 저장'):
+                    try:
+                        w=market.clean_weight({'unit':u,'target':v,'factor':factor,'summary_unit':summary})
+                        sale_units={market.spec_amount(r['label'])[0] for r in rows if r['enabled']}
+                        if not sale_units.issubset({u,v}): raise ValueError('장보기 판매 단위가 설정한 두 단위에 포함되어야 합니다.')
+                        cfg['weights'][name]=w; market.remember_rule(cfg,'weights',name,rows); _save(cfg)
+                    except (ValueError,ArithmeticError,TypeError) as e: st.error(str(e))
+            if st.button('선택 상품 환산규칙 삭제',disabled=not saved,key=f'market_weight_delete_{name}'):
+                cfg['weights'].pop(name,None); market.remember_rule(cfg,'weights',name,None); _save(cfg)
     st.markdown('---')
-    st.markdown('#### 등록된 중량 환산규칙')
+    st.markdown('#### 등록된 단위 환산규칙')
     if cfg['weights']:
         linked={r['display'] for r in items if r['matched']}
-        st.dataframe(pd.DataFrame([{'상품명':n,'단위':v['unit'],'중량(g)':v['grams'],'상태':issues.get(n,'연결됨' if n in linked else '연결 확인 필요')} for n,v in cfg['weights'].items()]),hide_index=True,use_container_width=True)
+        st.dataframe(pd.DataFrame([{'상품명':n,'환산규칙':f"1{v['unit']} = {market.weight_factor(v):f}{market.weight_target(v)}",'상태':issues.get(n,'연결됨' if n in linked else '연결 확인 필요')} for n,v in cfg['weights'].items()]),hide_index=True,use_container_width=True)
         orphan=[n for n in cfg['weights'] if n not in linked]
         if orphan:
             with st.expander('연결 확인 필요 규칙 삭제',expanded=False):

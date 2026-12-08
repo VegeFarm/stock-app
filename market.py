@@ -13,7 +13,8 @@ PREFIX = '상품 골라담기'
 MARKET_LABEL = '천원의장보기'
 NORMAL_LABEL = '채소팜상품'
 CATEGORIES = ['샐러드·쌈채소', '생허브·시트러스', '요리채소·가니쉬']
-SPEC = re.compile(r'(\d+(?:\.\d+)?)\s*(kg|g|통|개|팩|봉|단|박스)', re.I)
+UNITS = ('g','통','개','팩','봉','단','박스')
+SPEC = re.compile(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s*(kg|g|통|개|팩|봉|단|박스)', re.I)
 
 
 def is_market(value):
@@ -40,11 +41,55 @@ def spec_amount(value, weight=None):
     n, u = matches[0].groups(); n = Decimal(n); u = u.lower()
     if n <= 0:
         raise ValueError(f'잘못된 판매 규격: {value}')
-    if u == 'kg': return 'g', n * 1000
-    if u == 'g': return 'g', n
-    if weight and u == weight.get('unit'):
-        return 'g', n * Decimal(str(weight['grams']))
+    if u == 'kg': u,n='g',n*1000
+    if weight:
+        target=weight_target(weight)
+        if u in (weight['unit'],target):
+            return target,convert_amount(n,u,target,weight)
     return u, n
+
+
+def weight_target(rule):
+    return rule.get('target','g')
+
+
+def weight_factor(rule):
+    return Decimal(str(rule.get('factor',rule.get('grams'))))
+
+
+def clean_weight(rule):
+    unit=rule['unit']; target=weight_target(rule); factor=weight_factor(rule)
+    if unit not in UNITS or target not in UNITS or unit==target or not factor.is_finite() or factor<=0:
+        raise ValueError('환산 단위 및 수량 확인 필요')
+    if unit!='g' and target=='g' and 'target' not in rule:
+        return {'unit':unit,'grams':float(factor)}
+    summary=rule.get('summary_unit',target)
+    if summary not in (unit,target): raise ValueError('합계 기준 단위 확인 필요')
+    return {'unit':unit,'target':target,'factor':float(factor),'summary_unit':summary}
+
+
+def convert_amount(amount,source,target,rule=None):
+    if source==target: return amount
+    if not rule: raise ValueError('단위 환산규칙 미등록')
+    u,v=rule['unit'],weight_target(rule); f=weight_factor(rule)
+    if (source,target)==(u,v): return amount*f
+    if (source,target)==(v,u): return amount/f
+    raise ValueError(f'단위 환산규칙 불일치: {source} → {target}')
+
+
+def market_match(value,matcher):
+    label,name,_=option_fields(value)
+    result=matcher(label)
+    if result[1]: return result
+    clean=re.sub(r'\([^)]*\)','',name).strip()
+    if clean and clean!=label:
+        result2=matcher(clean)
+        if result2[1]: return result2
+    # Exact display-name fallback only; conflicting N rules are not guessed.
+    aliases=getattr(matcher,'market_aliases',{})
+    choices=aliases.get(re.sub(r'\s+',' ',clean),set())
+    if len(choices)==1: return next(iter(choices))
+    return result
 
 
 def config_path():
@@ -65,9 +110,7 @@ def validate_config(data):
         rr[str(k)] = float(d)
     ww = {}
     for k,v in weights.items():
-        d=Decimal(str(v['grams']))
-        if v['unit'] not in ('통','개','팩','봉','단','박스') or not d.is_finite() or d <= 0: raise ValueError('환산 단위 및 중량 확인 필요')
-        ww[str(k)] = {'unit':v['unit'],'grams':float(d)}
+        ww[str(k)] = clean_weight(v)
     oo=[]; seen=set()
     for o in options:
         p=str(o['product']); i=str(o['id']); label=str(o['label']); category=str(o.get('category',''))
@@ -88,7 +131,7 @@ def option_fields(value):
     if len(matches)==1 and '~' not in label:
         m=matches[0]
         name=label[:m.start()].strip() or label
-        spec=re.sub(r'\s+', '', m.group(0))
+        spec=re.sub(r'\s+', '', m.group(0)).replace(',','')
     else:
         name=label; spec='확인 필요'
     return label,name,spec
@@ -171,7 +214,7 @@ def catalog_diff(old,new,matcher=None):
         for o in rows:
             label,name,_=option_fields(o['label'])
             if matcher:
-                display,ok,_=matcher(option_text(o['label']))
+                display,ok,_=market_match(o['label'],matcher)
                 if ok: name=display
             out[name].add(o['category'])
         return out
@@ -221,7 +264,7 @@ def remember_rule(cfg,kind,key,rows):
 
 def rule_issues(cfg,items,stock_cfg,matcher):
     links=rule_links(items,stock_cfg,matcher); issues=[]
-    for kind,title in [('ratios','재고 배분'),('weights','중량 환산')]:
+    for kind,title in [('ratios','재고 배분'),('weights','단위 환산')]:
         for key in cfg[kind]:
             rows=links[kind].get(key,[]); ref=cfg['rule_refs'][kind].get(key)
             reasons=[]
@@ -231,13 +274,13 @@ def rule_issues(cfg,items,stock_cfg,matcher):
                 reasons.append('기존 설정 저장 당시와 옵션·규격·상품명·카테고리 또는 사용여부가 달라짐')
             if kind=='ratios' and rows:
                 try:
-                    specs={spec_amount(r['label'],cfg['weights'].get(r['display'])) for r in rows if r['enabled']}
+                    specs={spec_amount(r['label']) for r in rows if r['enabled']}
                     if len(specs)>1: reasons.append('장보기 옵션 판매 규격 불일치 — 균등 배분 불가')
                 except ValueError: reasons.append('판매 규격 확인 필요')
             if kind=='weights' and rows:
                 try:
                     units={spec_amount(r['label'])[0] for r in rows if r['enabled']}
-                    if units and units!={cfg[kind][key]['unit']}: reasons.append('현재 판매 단위와 환산 단위 불일치')
+                    if units and not units.issubset({cfg[kind][key]['unit'],weight_target(cfg[kind][key])}): reasons.append('현재 판매 단위와 환산 단위 불일치')
                 except ValueError: reasons.append('판매 규격 확인 필요')
             if reasons:
                 def describe(values):
@@ -262,11 +305,11 @@ def allocation_review(cfg,base,display,options,matcher):
         if name not in cfg['weights']: continue
         if name==display or keys & {option_key(r) for r in old} or raw_names & {r['name'] for r in old}:
             if name!=display or old!=current:
-                raise ValueError('기존 중량 환산규칙 연결 변경 — 확인 필요')
+                raise ValueError('기존 단위 환산규칙 연결 변경 — 확인 필요')
     if display in cfg['weights']:
         units={spec_amount(r['label'])[0] for r in linked if r['enabled']}
-        if units and units!={cfg['weights'][display]['unit']}:
-            raise ValueError('현재 판매 단위와 중량 환산규칙 불일치')
+        if units and not units.issubset({cfg['weights'][display]['unit'],weight_target(cfg['weights'][display])}):
+            raise ValueError('현재 판매 단위와 단위 환산규칙 불일치')
 
 def replace_catalog(cfg, rows, source='수동', matcher=None, stock_cfg=None):
     """Validate the complete import before comparing and replacing the last saved catalog."""
@@ -291,7 +334,7 @@ def catalog_items(cfg, matcher):
     items=[]
     for o in cfg['options']:
         label,name,spec=option_fields(o['label'])
-        display,ok,_=matcher(option_text(o['label']))
+        display,ok,_=market_match(o['label'],matcher)
         key=('mapped',display) if ok else ('raw',name)
         items.append({**o,'name':name or label,'spec':spec,'display':display if ok else '',
                       'matched':bool(ok),'group':key})
@@ -316,7 +359,8 @@ def resolve_stock_base(display, stock_cfg, matcher):
         if not name: continue
         keyword=str(p.get('keyword') or name)
         mapped,ok,_=matcher(keyword)
-        if (ok and mapped==display) or (not ok and name==display):
+        mapped_name,ok_name,_=matcher(name)
+        if name==display or (ok and mapped==display) or (ok_name and mapped_name==display):
             candidates.append(name)
     candidates=list(dict.fromkeys(candidates))
     if len(candidates)!=1:
@@ -329,7 +373,7 @@ def resolve_stock_base(display, stock_cfg, matcher):
 
 # Read-only comparison of persisted rules. This does not change allocation math.
 def compare_sale_units(items, stock_cfg, matcher, expression_rules):
-    """Classify only explicit units; output expression rules are hints, not sale specs."""
+    """Classify explicit units in either direction; expression rules suggest confirmed values only."""
     pack, box, ea = expression_rules
     result=[]
     for group in catalog_groups(items).values():
@@ -338,7 +382,7 @@ def compare_sale_units(items, stock_cfg, matcher, expression_rules):
         name=active[0]['display'] if active[0]['matched'] else active[0]['name']
         row={'name':name,'matched':bool(active[0]['matched']), 'normal_specs':[],
              'market_specs':list(dict.fromkeys(r['spec'] for r in active)),
-             'unit':'','status':'unknown','reason':'','hint':''}
+             'unit':'','target':'','normal_unit':'','market_unit':'','suggested':None,'base':'','status':'unknown','reason':'','hint':''}
         result.append(row)
         hints=[]
         for rules,unit,key,mult in ((pack,'팩','size_g',1),(box,'박스','size_kg',1000),(ea,'개','size_g',1)):
@@ -355,7 +399,8 @@ def compare_sale_units(items, stock_cfg, matcher, expression_rules):
             row['reason']='장보기 판매 규격 확인 필요'; continue
         base,error=resolve_stock_base(name,stock_cfg,matcher)
         if not base:
-            row['reason']=error; continue
+            row['reason']=error + (' — 제품별 합계 표현 규칙 참고 가능 (실제 판매 규격 확인 필요)' if hints else ''); continue
+        row['base']=base
         product=next(p for p in stock_cfg['products'] if p.get('name')==base)
         base_kw=str(product.get('keyword') or base).strip()
         normal_units=set(); incomplete=False
@@ -376,11 +421,18 @@ def compare_sale_units(items, stock_cfg, matcher, expression_rules):
         if len(normal_units)!=1 or len(market_units)!=1:
             row['reason']='여러 판매 단위가 혼용됨 — 개별 확인 필요'; continue
         nu=next(iter(normal_units)); mu=next(iter(market_units))
+        row['normal_unit']=nu; row['market_unit']=mu
         if nu==mu:
             row['status']='same'; continue
-        if nu=='g' and mu in ('통','개','팩','봉','단','박스'):
-            row['status']='needed'; row['unit']=mu; continue
-        row['reason']='기존 장보기 환산 방식(개수→g)으로 자동 판단할 수 없는 단위 조합'
+        # Prefer 1 count = X g when possible, otherwise 1 normal unit = X market units.
+        u,v=(mu,'g') if nu=='g' else ((nu,'g') if mu=='g' else (nu,mu))
+        row.update(status='needed',unit=u,target=v)
+        if v=='g':
+            rule_map,field,mult={'팩':(pack,'size_g',1),'박스':(box,'size_kg',1000),'개':(ea,'size_g',1)}.get(u,({},'',1))
+            try:
+                candidate=Decimal(str(rule_map[name][field]))*mult
+                if candidate.is_finite() and candidate>0: row['suggested']=float(candidate)
+            except (KeyError,TypeError,ValueError,ArithmeticError): pass
     return sorted(result,key=lambda r:r['name'])
 
 
@@ -391,7 +443,7 @@ def cached_sale_unit_comparison(cfg, stock_cfg, mapping_rules, matcher, expressi
     falls back to an in-process calculation.
     """
     import hashlib
-    inputs={'version':1,'options':catalog_snapshot(cfg['options']),
+    inputs={'version':2,'options':catalog_snapshot(cfg['options']),
             'products':stock_cfg.get('products',[]),'rules':stock_cfg.get('rules',{}),
             'mapping':mapping_rules,'expressions':expression_rules}
     key=hashlib.sha256(json.dumps(inputs,ensure_ascii=False,sort_keys=True,default=str).encode('utf-8')).hexdigest()
@@ -463,16 +515,22 @@ def excel_options(ws, header_row, cfg):
 def allocate(normal, options, ratio, weight=None):
     """normal: [(key, spec, integer delta)], options: list of option dicts.
     Returns nonnegative integer increments, never exceeds original total."""
-    normal_specs=[]; units=set(); total=Decimal(0)
+    normal_specs=[]; units=set(); total=Decimal(0); raw_normal=[]; raw_options=[]
     for key,label,qty in normal:
         q=Decimal(str(qty)); u,a=spec_amount(label)
         if not q.is_finite() or q<0 or q!=q.to_integral_value(): raise ValueError('배분 대상의 기존 재고 증감은 0 이상의 정수여야 합니다.')
-        normal_specs.append((key,a,int(q))); units.add(u); total+=a*q
-    opts=[]
+        raw_normal.append((key,u,a,int(q))); units.add(u)
     for o in options:
         if not o.get('enabled',True): continue
-        u,a=spec_amount(o['label'],weight); units.add(u); opts.append((o,a))
-    if len(units)!=1 or not opts or not normal_specs: raise ValueError('판매 단위 불일치/장보기 연결 없음 (중량 환산규칙 확인)')
+        u,a=spec_amount(o['label']); units.add(u); raw_options.append((o,u,a))
+    if not raw_options or not raw_normal: raise ValueError('장보기 연결 없음')
+    if len(units)==1: target=next(iter(units))
+    elif weight and units.issubset({weight['unit'],weight_target(weight)}):
+        target=weight_target(weight)
+    else: raise ValueError('판매 단위 불일치 (단위 환산규칙 확인)')
+    for key,u,a,q in raw_normal:
+        a=convert_amount(a,u,target,weight); normal_specs.append((key,a,q)); total+=a*q
+    opts=[(o,convert_amount(a,u,target,weight)) for o,u,a in raw_options]
     # Duplicate categories must represent identical sale units for equal-count allocation.
     if len({a for _,a in opts}) != 1: raise ValueError('중복 장보기 옵션의 판매 규격이 다릅니다.')
     ratio=Decimal(str(ratio))/100; a=opts[0][1]
@@ -521,7 +579,7 @@ def plan_allocations(rows, actions, missing, cfg, options, match_product):
             if not ok: raise ValueError('일반상품 상품명 매칭 실패')
             if any(match_product(x[1])[:2] != (display,True) for x in group): raise ValueError('일반상품 표시명 불일치')
             allocation_review(cfg,b,display,options,match_product)
-            linked=[o for o in options if match_product(option_text(o['label']))[:2] == (display,True) and o.get('enabled',True)]
+            linked=[o for o in options if market_match(o['label'],match_product)[:2] == (display,True) and o.get('enabled',True)]
             if ratios[b]==100 and not linked:
                 for key,_,d,_ in group: deltas[key]=d
                 continue
