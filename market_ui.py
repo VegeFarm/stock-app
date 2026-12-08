@@ -9,11 +9,43 @@ from openpyxl import load_workbook
 import market
 
 
-def _stock_names():
+def _stock_config():
     from config import APP_DATA_DIR
-    p=Path(os.environ.get('STOCKAPP_DATA_DIR') or str(APP_DATA_DIR/'stock_bulk'))/'stock_config.json'
-    if not p.exists(): return []
-    return [str(r['name']) for r in json.loads(p.read_text(encoding='utf-8')).get('products',[]) if r.get('name')]
+    root=Path(os.environ.get('STOCKAPP_DATA_DIR') or str(APP_DATA_DIR/'stock_bulk'))
+    for name in ('stock_config.json','stock_config.bak.json'):
+        p=root/name
+        if not p.exists(): continue
+        try:
+            data=json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(data,dict): return data
+        except (ValueError,OSError): continue
+    return {'products':[],'rules':{}}
+
+
+def _catalog(cfg,a):
+    matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
+    return market.catalog_items(cfg,matcher),matcher
+
+
+def _group_label(rows):
+    # Show storefront name(s), not only the internal mapped name.
+    names=list(dict.fromkeys(r['name'] for r in rows))
+    raw=' / '.join(names)
+    display=rows[0]['display']
+    return raw+(f' ({display})' if display and display not in names else '')
+
+
+def _catalog_select(items,key):
+    groups=market.catalog_groups(items)
+    if not groups:
+        st.info('상품목록 관리에서 옵션정보를 먼저 불러오세요.')
+        return None,[]
+    keys=sorted(groups,key=lambda k:_group_label(groups[k]))
+    # Streamlit selectbox supports typing to search, like existing stock rule UI.
+    chosen=st.selectbox('규칙을 편집할 기준 상품',keys,index=None,
+                        placeholder='상품명 검색 또는 선택',
+                        format_func=lambda k:_group_label(groups[k]),key=key)
+    return chosen,groups.get(chosen,[])
 
 
 def _save(cfg):
@@ -27,7 +59,7 @@ MARKET_PAGES = [
     ('📦 재고관리', '재고관리'),
     ('⚙️ 재고 배분 규칙', '재고 배분 규칙'),
     ('⚖️ 중량 환산규칙', '중량 환산규칙'),
-    ('🔗 카테고리 연동', '카테고리 연동'),
+    ('📋 상품목록 관리', '상품목록 관리'),
     ('📁 설정 백업/복원', '설정 백업/복원'),
 ]
 
@@ -36,6 +68,10 @@ def render_market_navigation():
     # Only shown inside the market page, like bulk stock's internal menu.
     names = [name for _, name in MARKET_PAGES]
     current = st.session_state.get('market_page', '주문 출력')
+    if current == '카테고리 연동':
+        current = '상품목록 관리'
+    if st.session_state.get('market_nav_radio') not in names:
+        st.session_state.pop('market_nav_radio', None)
     if current not in names:
         current = '주문 출력'
     numbers = '①②③④⑤⑥'
@@ -59,8 +95,8 @@ def render_market_page(app):
         render_outputs(app); return
     try:
         cfg=market.load_config()
-        if page=='카테고리 연동': render_categories(cfg,app)
-        elif page=='재고 배분 규칙': render_ratios(cfg)
+        if page=='상품목록 관리': render_categories(cfg,app)
+        elif page=='재고 배분 규칙': render_ratios(cfg,app)
         elif page=='중량 환산규칙': render_weights(cfg,app)
         elif page=='재고관리': render_stock(cfg)
         else: render_backup(cfg)
@@ -155,71 +191,163 @@ def render_outputs(a):
 
 
 def render_categories(cfg,a):
-    st.caption('각 카테고리의 스마트스토어 채널 상품번호를 등록합니다. 옵션 순번과 ID를 읽어 자동 연결합니다.')
+    st.caption('상품번호와 옵션정보를 최초 한 번 저장합니다. 상품 구성이 바뀌었을 때만 다시 불러오세요.')
+    st.markdown('#### 카테고리 연동 설정')
     with st.form('market_categories_form'):
         vals={c:st.text_input(c,value=cfg['categories'].get(c,'')) for c in market.CATEGORIES}
         if st.form_submit_button('상품번호 저장'):
             new={k:v.strip() for k,v in vals.items() if v.strip()}
-            cfg['options']=[o for o in cfg['options'] if new.get(o['category'])==o['product']]
-            cfg['categories']=new; _save(cfg)
+            if new != cfg['categories']:
+                # Retain unchanged categories; old IDs must never be used for new products.
+                cfg['options']=[o for o in cfg['options'] if new.get(o['category'])==o['product']]
+                cfg['catalog_updated_at']=''
+                cfg['categories']=new
+            _save(cfg)
     if st.button('네이버 API 옵션정보 불러오기'):
-        cfg['options']=market.fetch_live_options(cfg); _save(cfg)
+        try:
+            _save(market.replace_catalog(cfg,market.fetch_live_options(cfg)))
+        except Exception as e:
+            st.error(f'옵션 조회 실패 — 기존 저장 목록 유지: {e}')
     st.caption('중계서버 연결 전에는 스마트스토어 수정양식 엑셀로 옵션정보를 등록할 수 있습니다.')
     f=st.file_uploader('스마트스토어 상품 수정양식',type=['xlsx'],key='market_catalog_upload')
     if f and st.button('엑셀에서 옵션정보 불러오기'):
-        wb=load_workbook(io.BytesIO(f.getvalue())); ws=wb.active
         try:
-            header=next(r for r in range(1,min(ws.max_row,15)+1) if '옵션번호' in [c.value for c in ws[r]] and '상품번호' in [c.value for c in ws[r]])
-            if not cfg['categories']: raise ValueError('상품번호를 먼저 저장하세요.')
-            rows,_=market.excel_options(ws,header,cfg); cfg['options']=rows; _save(cfg)
-        finally: wb.close()
-    if cfg['options']:
-        matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
-        rows=[]
-        for o in cfg['options']:
-            p,ok,_=matcher(market.option_text(o['label']))
-            rows.append({'카테고리':o['category'],'옵션명':o['label'],'연결 상품':p if ok else '⚠️ 미매칭','사용':'Y' if o['enabled'] else 'N','옵션번호':o['id']})
-        st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+            wb=load_workbook(io.BytesIO(f.getvalue()),read_only=False); ws=wb.active
+            try:
+                header=next((r for r in range(1,min(ws.max_row,15)+1) if '옵션번호' in [c.value for c in ws[r]] and '상품번호' in [c.value for c in ws[r]]),None)
+                if header is None: raise ValueError('상품번호/옵션번호 열을 찾을 수 없습니다.')
+                if not cfg['categories']: raise ValueError('상품번호를 먼저 저장하세요.')
+                rows,_=market.excel_options(ws,header,cfg)
+                new=market.replace_catalog(cfg,rows)
+            finally: wb.close()
+            _save(new)
+        except Exception as e:
+            st.error(f'엑셀 불러오기 실패 — 기존 저장 목록 유지: {e}')
+    st.markdown('---')
+    st.markdown('#### 저장된 상품목록')
+    items,_=_catalog(cfg,a)
+    groups=market.catalog_groups(items)
+    duplicates={k:v for k,v in groups.items() if any(r['duplicate'] for r in v)}
+    cols=st.columns(3)
+    for col,title,n in zip(cols,['실제 품목','전체 옵션','중복 상품'],[len(groups),len(items),len(duplicates)]):
+        col.metric(title,f'{n}'+('개' if title=='전체 옵션' else '종'))
+    st.caption('마지막 업데이트: '+(cfg.get('catalog_updated_at','').replace('T',' ').replace('+09:00',' (KST)') or '기록 없음 / 옵션정보 다시 불러오기 필요'))
+    st.caption('★ 중복 등록 상품 · 미사용 옵션도 목록에 표시합니다.')
+    if not items: st.info('저장된 상품목록이 없습니다. 옵션정보를 불러오세요.')
+    missing=set(cfg['categories'].values())-{o['product'] for o in items}
+    if missing: st.warning('새로 연결하거나 변경된 카테고리의 옵션정보를 다시 불러오세요.')
+    for c,col in zip(market.CATEGORIES,st.columns(3)):
+        rows=[r for r in items if r['category']==c]
+        with col:
+            st.markdown(f'**{c}** ({len(rows)}개)')
+            if rows:
+                table=[{'상품명':('★ ' if r['duplicate'] else '')+r['name'],
+                        '규격':r['spec'],
+                        '상태':('미사용' if not r['enabled'] else '')+(' / ' if not r['enabled'] and not r['matched'] else '')+('미매칭' if not r['matched'] else '')} for r in rows]
+                # Plain native table: no color/highlight on duplicate rows.
+                df=pd.DataFrame(table)
+                if not df['상태'].any(): df=df.drop(columns=['상태'])
+                st.dataframe(df,hide_index=True,use_container_width=True,height=min(850,38+35*len(rows)))
+            else: st.caption('저장된 옵션 없음')
+    with st.expander(f'중복 등록 상품 ({len(duplicates)}종)',expanded=False):
+        if duplicates:
+            rows=[]
+            for group in duplicates.values():
+                categories=[c for c in market.CATEGORIES if any(r['category']==c for r in group)]
+                rows.append({'상품명':'★ '+_group_label(group),'등록 카테고리':' / '.join(categories)})
+            st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+        else: st.caption('중복 등록 상품 없음')
+    if any(not r['matched'] for r in items):
+        st.caption('미매칭 상품은 기존 상품명 매칭 규칙을 확인하세요. 규칙 편집/재고 배분은 연결된 상품만 가능합니다.')
+    st.caption('저장된 상품목록을 사용합니다. 표시된 목록은 실시간 재고가 아닙니다.')
 
 
-def render_ratios(cfg):
+def render_ratios(cfg,a):
     st.caption('직접 등록한 상품만 배분합니다. 미등록 상품은 기존 MAP/MUL 그대로, 장보기 재고 변경 없음. 여분 0, 중복 카테고리 균등 배분.')
-    names=sorted(set(_stock_names())-set(cfg['ratios']))
-    if names:
-        with st.form('market_ratio_add'):
-            name=st.selectbox('재고 산출 규칙 상품',names)
-            ratio=st.number_input('일반상품 (%)',0,100,80)
-            if st.form_submit_button('상품 추가'):
-                cfg['ratios'][name]=ratio; _save(cfg)
-    elif not cfg['ratios']: st.info('기존 재고일괄변경 메뉴에서 상품목록을 먼저 저장하세요.')
+    items,matcher=_catalog(cfg,a)
+    stock_cfg=_stock_config()
+    chosen,rows=_catalog_select(items,'market_ratio_catalog_select')
+    connected={}
+    for k,group in market.catalog_groups(items).items():
+        if group[0]['matched']:
+            base,_=market.resolve_stock_base(group[0]['display'],stock_cfg,matcher)
+            if base: connected[base]=k
+    if rows:
+        st.caption('연결 카테고리: '+' / '.join(dict.fromkeys(r['category'] for r in rows)))
+        base,error=market.resolve_stock_base(rows[0]['display'],stock_cfg,matcher) if rows[0]['matched'] else (None,'기존 상품명 매칭 규칙 미연결')
+        if not any(r['enabled'] for r in rows): error='사용 중인 장보기 옵션 없음'; base=None
+        if not base:
+            st.warning(error+' — 재고일괄변경의 기준 상품 및 상품명 매칭 규칙을 확인하세요.')
+        else:
+            st.caption(f'재고 산출 기준 상품: {base} · '+('규칙 등록됨' if base in cfg['ratios'] else '규칙 미등록'))
+            ratio=st.number_input('일반상품 (%)',0.0,100.0,float(cfg['ratios'].get(base,80)),step=1.0,key=f'market_ratio_value_{base}')
+            st.write(f'천원의 장보기: {100-ratio:g}%')
+            c1,c2=st.columns(2)
+            if c1.button('배분 비율 저장',key=f'market_ratio_save_{base}'):
+                cfg['ratios'][base]=ratio; _save(cfg)
+            if c2.button('선택 상품 규칙 삭제',disabled=base not in cfg['ratios'],key=f'market_ratio_delete_{base}'):
+                cfg['ratios'].pop(base,None); _save(cfg)
+    st.markdown('---')
+    st.markdown('#### 등록된 재고 배분 규칙')
     if cfg['ratios']:
-        df=pd.DataFrame([{'상품명':n,'일반상품(%)':v,'장보기(%)':100-v,'삭제':False} for n,v in cfg['ratios'].items()])
-        edited=st.data_editor(df,hide_index=True,disabled=['상품명','장보기(%)'],column_config={'일반상품(%)':st.column_config.NumberColumn(min_value=0,max_value=100,step=1),'삭제':st.column_config.CheckboxColumn()},key='market_ratio_edit',use_container_width=True)
-        if st.button('배분 비율 저장'):
-            cfg['ratios']={r['상품명']:r['일반상품(%)'] for _,r in edited.iterrows() if not r['삭제']}; _save(cfg)
+        st.dataframe(pd.DataFrame([{'상품명':n,'일반상품(%)':v,'장보기(%)':100-v,'상태':'연결됨' if n in connected else '연결 확인 필요'} for n,v in cfg['ratios'].items()]),hide_index=True,use_container_width=True)
+        orphan=[n for n in cfg['ratios'] if n not in connected]
+        if orphan:
+            st.warning('현재 상품목록과 연결되지 않는 기존 규칙은 자동 삭제하지 않습니다.')
+            with st.expander('연결 확인 필요 규칙 삭제',expanded=False):
+                n=st.selectbox('삭제할 기존 규칙',orphan,key='market_ratio_orphan')
+                if st.button('선택 규칙 삭제',key='market_ratio_orphan_delete'):
+                    cfg['ratios'].pop(n,None); _save(cfg)
+    else: st.caption('등록된 배분 규칙 없음')
 
 
 def render_weights(cfg,a):
     st.caption('천원의 장보기 전용. 판매 단위는 그대로 출력하고 제품별 합계와 재고 배분에서만 환산합니다.')
-    names=sorted({r['display_name'] for r in a['load_mapping_rules']() if r.get('enabled',True) and r.get('display_name')}-set(cfg['weights']))
-    if names:
-        with st.form('market_weight_add'):
-            name=st.selectbox('표시 상품명',names)
-            unit=st.selectbox('1단위',['통','개','팩','봉','단','박스'])
-            grams=st.number_input('단위당 중량(g)',min_value=0.01,value=100.0)
-            if st.form_submit_button('환산규칙 추가'):
-                cfg['weights'][name]={'unit':unit,'grams':grams}; _save(cfg)
+    items,_=_catalog(cfg,a)
+    chosen,rows=_catalog_select(items,'market_weight_catalog_select')
+    units=['통','개','팩','봉','단','박스']
+    if rows:
+        name=rows[0]['display']
+        if not rows[0]['matched']:
+            st.warning('기존 상품명 매칭 규칙 미연결 — 매칭 규칙을 먼저 확인하세요.')
+        else:
+            sale_units=[]
+            for r in rows:
+                try:
+                    u,_=market.spec_amount(r['label'])
+                    if u in units and u not in sale_units: sale_units.append(u)
+                except ValueError: pass
+            saved=cfg['weights'].get(name)
+            if not sale_units and not saved:
+                st.info('중량으로 판매하는 상품에는 별도 환산규칙이 필요하지 않습니다.')
+            else:
+                opts=list(dict.fromkeys(sale_units+([saved['unit']] if saved else [])))
+                st.caption(f'연결 상품: {name} · 판매 규격: '+', '.join(dict.fromkeys(r['spec'] for r in rows)))
+                with st.form(f'market_weight_form_{name}'):
+                    unit=st.selectbox('1단위',opts,index=opts.index(saved['unit']) if saved else 0)
+                    grams=st.number_input('단위당 중량(g)',min_value=0.01,value=float(saved['grams']) if saved else 100.0)
+                    if st.form_submit_button('환산규칙 저장'):
+                        cfg['weights'][name]={'unit':unit,'grams':grams}; _save(cfg)
+                if st.button('선택 상품 환산규칙 삭제',disabled=not saved,key=f'market_weight_delete_{name}'):
+                    cfg['weights'].pop(name,None); _save(cfg)
+    st.markdown('---')
+    st.markdown('#### 등록된 중량 환산규칙')
     if cfg['weights']:
-        df=pd.DataFrame([{'상품명':n,'단위':v['unit'],'중량(g)':v['grams'],'삭제':False} for n,v in cfg['weights'].items()])
-        edited=st.data_editor(df,hide_index=True,disabled=['상품명'],column_config={'단위':st.column_config.SelectboxColumn(options=['통','개','팩','봉','단','박스']),'중량(g)':st.column_config.NumberColumn(min_value=0.01),'삭제':st.column_config.CheckboxColumn()},key='market_weight_edit',use_container_width=True)
-        if st.button('중량 환산규칙 저장'):
-            cfg['weights']={r['상품명']:{'unit':r['단위'],'grams':r['중량(g)']} for _,r in edited.iterrows() if not r['삭제']}; _save(cfg)
+        linked={r['display'] for r in items if r['matched']}
+        st.dataframe(pd.DataFrame([{'상품명':n,'단위':v['unit'],'중량(g)':v['grams'],'상태':'연결됨' if n in linked else '연결 확인 필요'} for n,v in cfg['weights'].items()]),hide_index=True,use_container_width=True)
+        orphan=[n for n in cfg['weights'] if n not in linked]
+        if orphan:
+            with st.expander('연결 확인 필요 규칙 삭제',expanded=False):
+                n=st.selectbox('삭제할 기존 환산규칙',orphan,key='market_weight_orphan')
+                if st.button('선택 규칙 삭제',key='market_weight_orphan_delete'):
+                    cfg['weights'].pop(n,None); _save(cfg)
+    else: st.caption('등록된 환산규칙 없음')
 
 
 def render_stock(cfg):
     st.caption('카테고리별 옵션 재고를 수정합니다. 직접 수정은 일반상품에 영향을 주지 않습니다. 실제 보유량 확인 후 반영하세요.')
     if not cfg['categories']:
-        st.info('카테고리 연동 메뉴에서 상품번호를 먼저 등록하고 저장해 주세요.')
+        st.info('상품목록 관리 메뉴에서 상품번호를 먼저 등록하고 저장해 주세요.')
         return
     mode=st.radio('재고 수정 방식',['네이버 API','엑셀 수정양식'],horizontal=True,key='market_stock_mode')
     if mode=='네이버 API':

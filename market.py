@@ -6,6 +6,8 @@ import tempfile
 from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 PREFIX = '상품 골라담기'
 MARKET_LABEL = '천원의장보기'
@@ -70,8 +72,73 @@ def validate_config(data):
     for o in options:
         p=str(o['product']); i=str(o['id']); label=str(o['label']); category=str(o.get('category',''))
         if p not in cats.values() or not i.isdigit() or (p,i) in seen or not label.strip(): raise ValueError('옵션 연결 정보 오류')
-        seen.add((p,i)); oo.append({'product':p,'id':i,'label':label,'category':category,'enabled':bool(o.get('enabled',True)), **({'origin':str(o['origin'])} if o.get('origin') else {})})
-    return {'version':1,'categories':cats,'ratios':rr,'weights':ww,'options':oo}
+        expected_category=next(k for k,v in cats.items() if v==p)
+        if category and category!=expected_category: raise ValueError('옵션 카테고리 연결 정보 오류')
+        seen.add((p,i)); oo.append({'product':p,'id':i,'label':label,'category':expected_category,'enabled':bool(o.get('enabled',True)), **({'origin':str(o['origin'])} if o.get('origin') else {})})
+    return {'version':1,'categories':cats,'ratios':rr,'weights':ww,'options':oo,
+            'catalog_updated_at':str(data.get('catalog_updated_at') or '')}
+
+
+def replace_catalog(cfg, rows):
+    """Validate a complete import before replacing the last saved catalog."""
+    if not cfg['categories'] or not rows:
+        raise ValueError('불러온 옵션이 없습니다. 기존 목록을 유지합니다.')
+    if {str(o['product']) for o in rows} != set(cfg['categories'].values()):
+        raise ValueError('등록된 카테고리의 옵션이 누락되었습니다.')
+    new = {**cfg, 'options':rows,
+           'catalog_updated_at':datetime.now(ZoneInfo('Asia/Seoul')).isoformat(timespec='seconds')}
+    return validate_config(new)
+
+
+def catalog_items(cfg, matcher):
+    """Build views from saved option labels; no network or stock query."""
+    items=[]
+    for o in cfg['options']:
+        label=option_text(o['label']).replace('㎏','kg')
+        matches=list(SPEC.finditer(label))
+        # Retain the original option if the specification is ambiguous.
+        if len(matches)==1 and '~' not in label:
+            m=matches[0]
+            name=label[:m.start()].strip()
+            spec=m.group(0).replace(' ','')
+            suffix=label[m.end():].strip()
+            if suffix: spec+=' '+suffix
+        else:
+            name=label; spec='확인 필요'
+        display,ok,_=matcher(label)
+        key=('mapped',display) if ok else ('raw',name)
+        items.append({**o,'name':name or label,'spec':spec,'display':display if ok else '',
+                      'matched':bool(ok),'group':key})
+    cats=defaultdict(set)
+    for row in items: cats[row['group']].add(row['category'])
+    for row in items: row['duplicate']=len(cats[row['group']])>1
+    return items
+
+
+def catalog_groups(items):
+    groups={}
+    for row in items:
+        groups.setdefault(row['group'],[]).append(row)
+    return groups
+
+
+def resolve_stock_base(display, stock_cfg, matcher):
+    """The ratio key must be the existing MAP/MUL base, not a guessed alias."""
+    candidates=[]
+    for p in stock_cfg.get('products',[]):
+        name=str(p.get('name') or '').strip()
+        if not name: continue
+        keyword=str(p.get('keyword') or name)
+        mapped,ok,_=matcher(keyword)
+        if (ok and mapped==display) or (not ok and name==display):
+            candidates.append(name)
+    candidates=list(dict.fromkeys(candidates))
+    if len(candidates)!=1:
+        return None, '재고 산출 기준 상품 미연결' if not candidates else '재고 산출 기준 상품 중복: '+', '.join(candidates)
+    base=candidates[0]
+    if not stock_cfg.get('rules',{}).get(base):
+        return None, f'{base}: MAP/MUL 규칙 미등록'
+    return base, ''
 
 
 def load_config():
