@@ -315,9 +315,21 @@ def render_pricing(cfg,a):
         if rule['method']!='proportional' and not catalog_rows.get(rule['name']):
             choices.setdefault(rule['name'],[])
     names=sorted(choices)
-    left,right=st.columns([2,3],gap='medium')
+    # Match the two top controls without changing any other Streamlit widget.
+    st.markdown('''<style>
+    .st-key-market_price_search_align [data-baseweb="select"] > div {
+        min-height: 44px; box-sizing: border-box;
+    }
+    .st-key-market_price_exceptions_align [data-testid="stExpander"] details > summary {
+        min-height: 42px; box-sizing: border-box; padding-block: 0;
+        align-items: center;
+    }
+    </style>''',unsafe_allow_html=True)
+    left,right=st.columns([1,1],gap='medium')
     with left:
-        name=st.selectbox('상품명 검색',names,index=None,placeholder='상품명 검색 또는 선택',key='market_price_rule_name')
+        with st.container(key='market_price_search_align'):
+            st.markdown('상품명 검색')
+            name=st.selectbox('상품명 검색',names,index=None,placeholder='상품명 검색 또는 선택',key='market_price_rule_name',label_visibility='collapsed')
         if name:
             group=choices[name]
             existing=None; spec_error=''; u=q=None
@@ -353,19 +365,21 @@ def render_pricing(cfg,a):
     with right:
         labels={'weight':'지정 중량','ratio':'판매가 비율','fixed':'고정 판매가'}
         exceptions=[r for r in conf['rules'] if r['method']!='proportional']
-        with st.expander(f'📋 등록된 상품별 예외 가격책정 규칙 ({len(exceptions)}종)',expanded=True):
-            if exceptions:
-                records=[]
-                for r in exceptions:
-                    try:
-                        unit,qty=mp.catalog_spec(catalog_rows.get(r['name'],[]))
-                        spec=f'{int(qty)}{unit}'
-                        status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '규격 변경 — 확인 필요'
-                    except ValueError as e:
-                        spec='—'; status=str(e)
-                    records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']],'설정값':max(1,mp.integer_display(r['amount'])),'상태':status})
-                st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True)
-            else: st.caption('등록된 예외 규칙 없음')
+        with st.container(key='market_price_exceptions_align'):
+            st.markdown('등록된 예외 규칙')
+            with st.expander(f'📋 등록된 상품별 예외 가격책정 규칙 ({len(exceptions)}종)',expanded=False):
+                if exceptions:
+                    records=[]
+                    for r in exceptions:
+                        try:
+                            unit,qty=mp.catalog_spec(catalog_rows.get(r['name'],[]))
+                            spec=f'{int(qty)}{unit}'
+                            status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '규격 변경 — 확인 필요'
+                        except ValueError as e:
+                            spec='—'; status=str(e)
+                        records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']],'설정값':max(1,mp.integer_display(r['amount'])),'상태':status})
+                    st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True)
+                else: st.caption('등록된 예외 규칙 없음')
 
 
 def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
