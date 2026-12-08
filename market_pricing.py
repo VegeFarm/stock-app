@@ -16,6 +16,20 @@ def norm(s): return re.sub(r'\s+','',str(s)).casefold()
 
 def raw_name(label): return market.option_fields(label)[1].strip()
 
+# Initial list from the supplied 2026-12-08 display-suspended CSV. User editable.
+DEFAULT_EXCLUDED = ['9818124913','9429892232','9255488849','9166268984','6034435169','6034419302','6034393790','5883161168','5478114658','5089721533']
+
+def excluded_ids(value):
+    if isinstance(value,str): value=re.split(r'[\s,;]+',value.strip()) if value.strip() else []
+    if not isinstance(value,list): raise ValueError('제외 상품번호 목록 형식 오류')
+    out=[]
+    for x in value:
+        x=str(x).strip()
+        if not re.fullmatch(r'[0-9]+',x) or int(x)<=0: raise ValueError('상품번호는 양의 정수만 입력하세요: '+x)
+        if x not in out: out.append(x)
+    return out
+
+
 def validate(data):
     settings={**DEFAULTS,**data.get('settings',{})}
     for k in DEFAULTS:
@@ -29,7 +43,7 @@ def validate(data):
     for r in data.get('rules',SEED):
         x={k:r[k] for k in ('name','title','base_qty','unit','qty','method','amount')}
         x['name']=str(x['name']).strip(); x['title']=str(x['title']).strip()
-        if not x['name'] or not x['title'] or norm(x['name']) in seen: raise ValueError('상품별 규칙 이름 또는 기준 상품명 중복/누락')
+        if not x['name'] or norm(x['name']) in seen: raise ValueError('상품별 규칙 이름 중복/누락')
         seen.add(norm(x['name']))
         if x['method'] not in ('proportional','weight','ratio','fixed') or x['unit'] not in market.UNITS: raise ValueError('상품별 규칙 방식/단위 확인')
         for k in ('base_qty','qty','amount'):
@@ -37,7 +51,7 @@ def validate(data):
             if v<=0: raise ValueError('기준 수량은 0보다 커야 합니다.')
             x[k]=float(v)
         rules.append(x)
-    return {'settings':settings,'rules':rules}
+    return {'settings':settings,'rules':rules,'excluded':excluded_ids(data.get('excluded',DEFAULT_EXCLUDED))}
 
 def shipping_rate(s):
     share=dec(s['dawn_share'])/100
@@ -59,8 +73,8 @@ def find_rule(rules,label,matcher):
     if ok:
         candidates=[]
         for r in rules:
-            a,matched,_=market.market_match(r['title'],matcher)
-            if matched and a==display: candidates.append(r)
+            a,matched,_=market.market_match(r['title'] or r['name'],matcher)
+            if (matched and a==display) or norm(r['name'])==norm(display): candidates.append(r)
         if len(candidates)==1: return candidates[0]
         if len(candidates)>1: raise ValueError('가격책정 기준 상품 중복')
     return None
@@ -69,59 +83,104 @@ def read_prices(ws,header,cfg):
     cols={str(c.value).strip():c.column for c in ws[header] if c.value is not None}
     for k in ('상품번호','상품명','판매가','옵션명'):
         if k not in cols: raise ValueError('수정양식에 '+k+' 열이 필요합니다.')
-    normal=defaultdict(list); parents={}; cats=set(cfg['categories'].values())
+    normal=[]; parents={}; cats=set(cfg['categories'].values()); seen=set()
     for row in range(header+1,ws.max_row+1):
         p=str(ws.cell(row,cols['상품번호']).value or '').strip()
         if not p.isdigit(): continue
+        if p in seen: raise ValueError('수정양식 상품번호 중복: '+p)
+        seen.add(p)
         title=str(ws.cell(row,cols['상품명']).value or '').strip()
         price=ws.cell(row,cols['판매가']).value
         if p in cats:
-            if p in parents: raise ValueError('카테고리 상품 행 중복')
             parents[p]=int(dec(price)); continue
         if market.is_market(ws.cell(row,cols['옵션명']).value): continue
-        # A normal combination-option base price is not a proven SKU price.
         option_name=str(ws.cell(row,cols['옵션명']).value or '').strip()
-        if option_name not in ('','배송방법'): continue
-        if option_name=='배송방법' and '옵션가' in cols:
+        issue=''
+        if option_name not in ('','배송방법'): issue='일반상품 옵션별 판매 규격 확인 필요'
+        elif option_name=='배송방법' and '옵션가' in cols:
             extras=re.split(r'[,\n]',str(ws.cell(row,cols['옵션가']).value or '0'))
             try:
-                if any(dec(x.strip() or 0)!=0 for x in extras): continue
-            except (ValueError,ArithmeticError): continue
+                if any(dec(x.strip() or 0)!=0 for x in extras): issue='배송방법별 추가금액 확인 필요'
+            except (ValueError,ArithmeticError): issue='배송방법별 추가금액 확인 필요'
         try:
             d=dec(price)
-            if d<=0 or d!=int(d): continue
-        except (ValueError,ArithmeticError): continue
-        normal[title].append(int(d))
+            if d<=0 or d!=int(d): raise ValueError()
+            price=int(d)
+        except (ValueError,ArithmeticError): price=None; issue=issue or '일반상품 판매가 확인 필요'
+        normal.append({'product':p,'title':title,'price':price,'issue':issue})
     return normal,parents
 
-def calculate(rows,normal,parents,pricing,matcher):
+# Parenthetical approximate weight is auxiliary, not an extra sale quantity.
+# A range is only used to establish a lower bound; it cannot be chosen automatically.
+RANGE=re.compile(r'(\d+(?:\.\d+)?)\s*(kg|g|통|개|팩|봉|단|박스)?\s*[~～–-]\s*(\d+(?:\.\d+)?)\s*(kg|g|통|개|팩|봉|단|박스)',re.I)
+
+def sale_spec(title):
+    t=str(title).replace('㎏','kg').replace(',','')
+    t=re.sub(r'\([^)]*(?:약|내외)[^)]*\)','',t)
+    m=RANGE.search(t)
+    if m:
+        n,u,n2,u2=m.groups(); u=(u or u2).lower(); u2=u2.lower()
+        n,n2=dec(n),dec(n2)
+        if u=='kg': u,n='g',n*1000
+        if u2=='kg': u2,n2='g',n2*1000
+        if u!=u2 or not 0<n<=n2 or market.SPEC.search(t[:m.start()]+t[m.end():]): raise ValueError('일반상품 범위 규격 확인 필요')
+        return u,n,True
+    u,n=market.spec_amount(t)
+    return u,n,False
+
+def legacy_weight(rule,record):
+    # The old price workbook explicitly used 500g for the exact 1-pack mushroom SKU.
+    if rule and rule['name']=='양송이' and rule['unit']=='g' and rule['base_qty']==500 and record['title']==rule['title'] and re.search(r'1\s*팩\s*\(약\s*500\s*g\)',record['title'],re.I):
+        return {'unit':'팩','grams':500}
+    return None
+
+def select_reference(candidates, target, rule, conversion):
+    if not candidates: raise ValueError('기준 일반상품 없음 (제외 목록 또는 상품명 매칭 확인)')
+    parsed=[]
+    for c in candidates:
+        try: u,n,ranged=sale_spec(c['title'])
+        except ValueError: raise ValueError('일반상품 판매 규격 확인 필요: '+c['title'])
+        parsed.append((c,u,n,ranged))
+    units={u for _,u,_,_ in parsed}
+    if target is None:
+        target=next(iter(units)) if len(units)==1 else (market.weight_target(conversion) if conversion else 'g')
+    choices=[]
+    for c,u,n,ranged in parsed:
+        try: comparable=market.convert_amount(n,u,target,conversion or legacy_weight(rule,c))
+        except (ValueError,ArithmeticError,KeyError): raise ValueError('일반상품 단위 환산규칙 확인 필요: '+c['title'])
+        choices.append((comparable,c,u,n,ranged))
+    smallest=min(v[0] for v in choices)
+    same=[v for v in choices if v[0]==smallest]
+    if any(v[4] or v[1]['issue'] for v in same):
+        bad=next(v for v in same if v[4] or v[1]['issue'])
+        raise ValueError((bad[1]['issue'] or '최소 판매 규격이 범위로 표시됨')+': '+bad[1]['title'])
+    # Same quantity: highest listed selling price. Product ID breaks exact ties deterministically.
+    return sorted(same,key=lambda v:(-v[1]['price'],v[1]['product']))[0]
+
+def calculate(rows,normal,parents,pricing,matcher,weights=None):
     conf=validate(pricing); settings=conf['settings']; rate=shipping_rate(settings); results=[]
+    # Index once per calculation; stock zero is deliberately not a filter.
+    excluded=set(conf['excluded']); by_name=defaultdict(list)
+    for c in normal:
+        if c['product'] in excluded: continue
+        display,matched,_=market.market_match(c['title'],matcher)
+        if matched: by_name[norm(display)].append(c)
+    weights=weights or {}
     for o in rows:
         p=str(o['product']); base=parents.get(p); cur=base+o['price'] if base is not None else None
         display,matched,_=market.market_match(o['label'],matcher)
-        row={'product':p,'id':str(o['id']),'category':o['category'],'name':display if matched else raw_name(o['label']), 'label':o['label'],'current':cur,'recommended':None,'apply':None,'status':'확인 필요','reason':'','reference':'','comparison':None,'base':base}
+        row={'product':p,'id':str(o['id']),'category':o['category'],'name':display if matched else raw_name(o['label']), 'label':o['label'],'current':cur,'recommended':None,'apply':None,'status':'확인 필요','reason':'','reference':'','reference_id':'','reference_spec':'','reference_price':None,'comparison':None,'base':base}
         try:
             if base is None: raise ValueError('카테고리 기본 판매가 없음')
+            if not matched: raise ValueError('상품명 매칭 규칙 확인 필요')
             unit,qty=market.spec_amount(o['label']); rule=find_rule(conf['rules'],o['label'],matcher)
-            if rule is None:
-                # New item: only use a uniquely matched smallest SKU with a clear matching unit.
-                if not matched: raise ValueError('상품별 가격책정 기준 미등록')
-                candidates=[]
-                for title,prices in normal.items():
-                    a,ok,_=market.market_match(title,matcher)
-                    if not ok or a!=display or len(prices)!=1: continue
-                    try: u,n=market.spec_amount(title)
-                    except ValueError: continue
-                    if u==unit: candidates.append((n,title))
-                candidates.sort()
-                if not candidates or (len(candidates)>1 and candidates[0][0]==candidates[1][0]): raise ValueError('기준 일반상품 또는 규격 확인 필요')
-                n,title=candidates[0]; rule={'title':title,'base_qty':n,'unit':unit,'qty':qty,'method':'proportional','amount':qty}
-            row['reference']=rule['title']
-            if (unit,qty)!=(rule['unit'],dec(rule['qty'])): raise ValueError('장보기 판매 규격 불일치 — 가격책정 규칙 확인')
-            prices=normal.get(rule['title'],[])
-            if len(prices)!=1: raise ValueError('기준 일반상품 없음 또는 중복')
-            price=dec(prices[0]); method=rule['method']; n=dec(rule['base_qty']); amount=dec(rule['amount'])
-            # Seed special conversions are deliberate, from the user's pricing workbook.
+            method=rule['method'] if rule else 'proportional'
+            if rule and method!='proportional' and (unit,qty)!=(rule['unit'],dec(rule['qty'])): raise ValueError('장보기 판매 규격 불일치 — 가격책정 규칙 확인')
+            amount=dec(rule['amount']) if rule else qty
+            target='g' if method=='weight' else (None if method=='ratio' else unit)
+            n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule,weights.get(display))
+            price=dec(c['price'])
+            row.update(reference=c['title'],reference_id=c['product'],reference_spec=f'{base_qty:f}{base_unit}',reference_price=c['price'])
             if method=='weight': equivalent=price/n*amount
             elif method=='ratio': equivalent=price/amount
             else: equivalent=price/n*qty
@@ -141,7 +200,6 @@ def calculate(rows,normal,parents,pricing,matcher):
             else: row.update(apply=rec,status='정상')
         except (ValueError,ArithmeticError,TypeError,KeyError) as e: row['reason']=str(e)
         results.append(row)
-    # Duplicates must get identical final sale prices. If one cannot be priced, block all matching duplicates.
     groups=defaultdict(list)
     for row in results: groups[norm(row['name'])].append(row)
     for group in groups.values():
