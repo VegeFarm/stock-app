@@ -50,6 +50,9 @@ def validate(data):
             v=dec(x[k]);
             if v<=0: raise ValueError('기준 수량은 0보다 커야 합니다.')
             x[k]=float(v)
+        ref=str(r.get('reference_product') or '').strip()
+        if ref and (not re.fullmatch(r'[0-9]+',ref) or int(ref)<=0): raise ValueError('기준 일반상품번호는 양의 정수만 입력하세요.')
+        if ref and x['method']=='ratio': x['reference_product']=ref
         rules.append(x)
     return {'settings':settings,'rules':rules,'excluded':excluded_ids(data.get('excluded',DEFAULT_EXCLUDED))}
 
@@ -126,6 +129,46 @@ def check_rule_spec(rule, unit, qty, catalog_rows=None):
         raise ValueError('장보기 판매 규격 변경 — 가격책정 예외 설정을 확인하고 다시 저장하세요.')
 
 
+def edit_exception_rules(rules, original, edited, catalog_rows, labels):
+    """Apply only edited rows, retaining other rules and unconfirmed specs."""
+    before={r['상품명']:r for r in original}
+    after={r['상품명']:r for r in edited}
+    if len(before)!=len(original) or len(after)!=len(edited) or set(before)!=set(after):
+        raise ValueError('예외 규칙 표의 상품 목록이 변경되었습니다. 다시 불러오세요.')
+    reverse={v:k for k,v in labels.items()}
+    updated=[]
+    for rule in rules:
+        name=rule['name']
+        if name not in before:
+            updated.append(rule); continue
+        old,new=before[name],after[name]
+        method=reverse.get(new['방식'])
+        if method is None: raise ValueError(name+': 가격책정 방식 확인 필요')
+        ref=str(new.get('기준 일반상품번호') or '').strip()
+        if method!='ratio': ref=''
+        confirm=bool(new.get('규격 확인',False))
+        changed=(new['방식']!=old['방식'] or new['설정값']!=old['설정값'] or ref!=old['기준 일반상품번호'] or confirm)
+        if not changed:
+            updated.append(rule); continue
+        item={**rule,'method':method}
+        item.pop('reference_product',None)
+        if method=='proportional':
+            updated.append(item); continue
+        try: u,q=catalog_spec(catalog_rows.get(name,[]))
+        except ValueError as e: raise ValueError(name+': '+str(e))
+        if (u,q)!=(rule['unit'],dec(rule['qty'])) and not confirm:
+            raise ValueError(name+': 변경된 장보기 규격을 확인하고 규격 확인에 체크하세요.')
+        amount=dec(new['설정값'])
+        if amount<=0 or (method=='fixed' and amount!=int(amount)):
+            raise ValueError(name+': 예외 설정값 확인 필요')
+        if method=='ratio' and ref:
+            if not re.fullmatch(r'[0-9]+',ref) or int(ref)<=0: raise ValueError(name+': 기준 일반상품번호 확인 필요')
+            item['reference_product']=ref
+        item.update(unit=u,qty=float(q),amount=float(amount))
+        updated.append(item)
+    return updated
+
+
 def read_prices(ws,header,cfg):
     cols={str(c.value).strip():c.column for c in ws[header] if c.value is not None}
     for k in ('상품번호','상품명','판매가','옵션명'):
@@ -181,39 +224,56 @@ def legacy_weight(rule,record):
         return {'unit':'팩','grams':500}
     return None
 
-def select_reference(candidates, target, rule):
+def conversion_factors(display, expression, sale, errors=()):
+    """Use the exact same mapped product name and gram factors as inventory."""
+    # A malformed unnamed line cannot be safely attributed to just one product.
+    relevant=[e for e in errors if e.startswith('규칙 ') or e.startswith(display+':') or e.startswith(display+' ')]
+    if relevant: raise ValueError('판매 단위 환산 규칙 확인: '+ '; '.join(relevant))
+    expr=(expression or {}).get(display,{})
+    sales=(sale or {}).get(display,{})
+    if len(expr)>1: raise ValueError('최종 재고 단위를 하나만 설정하세요: '+display)
+    if any(u in sales and dec(sales[u])!=dec(v) for u,v in expr.items()): raise ValueError('판매 환산과 합계 표현 기준 중량 충돌: '+display)
+    out={u:dec(v) for u,v in {**expr,**sales}.items()}
+    if any(v<=0 for v in out.values()): raise ValueError('판매 단위 환산 중량 확인: '+display)
+    return out
+
+
+def select_reference(candidates, target, rule, factors=None, method='proportional'):
     if not candidates: raise ValueError('기준 일반상품 없음 (제외 목록 또는 상품명 매칭 확인)')
+    factors=factors or {}
+    explicit=rule.get('reference_product') if rule and method=='ratio' else None
+    if explicit:
+        candidates=[c for c in candidates if c['product']==explicit]
+        if not candidates: raise ValueError('지정 기준 일반상품 없음 (상품번호·제외 목록·매칭 확인): '+explicit)
     parsed=[]
     for c in candidates:
         try: u,n,ranged=sale_spec(c['title'])
         except ValueError: raise ValueError('일반상품 판매 규격 확인 필요: '+c['title'])
         parsed.append((c,u,n,ranged))
     units={u for _,u,_,_ in parsed}
-    if target is None:
-        target=next(iter(units)) if len(units)==1 else 'g'
+    if method=='ratio' and len(units)>1 and not explicit:
+        # A previously saved divisor may have been intended for a larger pack.
+        raise ValueError('판매가 비율 기준 일반상품번호를 지정하거나 기본 규칙으로 변경하세요 (일반상품 판매 단위 혼재).')
+    if target is None: target=next(iter(units)) if len(units)==1 else 'g'
     choices=[]
     for c,u,n,ranged in parsed:
-        if u==target:
-            comparable=n
+        if u==target: comparable=n
+        elif target=='g' and u in factors: comparable=n*factors[u]
         else:
-            # Keep only the previously confirmed mushroom pricing exception.
             known=legacy_weight(rule,c)
-            if known and (u,target)==('팩','g'):
-                comparable=n*dec(known['grams'])
-            elif known and (u,target)==('g','팩'):
-                comparable=n/dec(known['grams'])
-            else:
-                raise ValueError('일반상품 판매 단위가 달라 자동 비교 불가: '+c['title'])
+            if known and (u,target)==('팩','g'): comparable=n*dec(known['grams'])
+            else: raise ValueError('일반상품 판매 단위가 달라 자동 비교 불가 (환산 규칙 확인): '+c['title'])
         choices.append((comparable,c,u,n,ranged))
     smallest=min(v[0] for v in choices)
     same=[v for v in choices if v[0]==smallest]
-    if any(v[4] or v[1]['issue'] for v in same):
-        bad=next(v for v in same if v[4] or v[1]['issue'])
-        raise ValueError((bad[1]['issue'] or '최소 판매 규격이 범위로 표시됨')+': '+bad[1]['title'])
+    if any(v[4] or v[1]['issue'] or v[1]['price'] is None for v in same):
+        bad=next(v for v in same if v[4] or v[1]['issue'] or v[1]['price'] is None)
+        raise ValueError((bad[1]['issue'] or ('최소 판매 규격이 범위로 표시됨' if bad[4] else '일반상품 판매가 확인 필요'))+': '+bad[1]['title'])
     # Same quantity: highest listed selling price. Product ID breaks exact ties deterministically.
     return sorted(same,key=lambda v:(-v[1]['price'],v[1]['product']))[0]
 
-def calculate(rows,normal,parents,pricing,matcher,catalog=None):
+
+def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=None, sale=None, conversion_errors=()):
     conf=validate(pricing); settings=conf['settings']; rate=shipping_rate(settings); results=[]
     catalog_rows=rule_catalog_rows(catalog,conf['rules'],matcher) if catalog is not None else None
     # Index once per calculation; stock zero is deliberately not a filter.
@@ -241,13 +301,18 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None):
                 if not low<=rec<=high: raise ValueError(f'고정 판매가가 옵션가 허용 범위({low:,}~{high:,}원)를 벗어남')
                 row.update(apply=rec,status='정상',reason='고정 판매가 적용 (기준 일반상품 불필요)')
             else:
+                # Ratio uses the selling price of the selected SKU directly, not grams.
+                factors={} if method=='ratio' else conversion_factors(display,expression,sale,conversion_errors)
                 target='g' if method=='weight' else (None if method=='ratio' else unit)
-                n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule)
+                effective_qty=qty
+                if method=='proportional' and unit!='g' and unit in factors:
+                    target='g'; effective_qty=qty*factors[unit]
+                n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule,factors,method)
                 price=dec(c['price'])
                 row.update(reference=c['title'],reference_id=c['product'],reference_spec=f'{base_qty:f}{base_unit}',reference_price=c['price'])
                 if method=='weight': equivalent=price/n*amount
                 elif method=='ratio': equivalent=price/amount
-                else: equivalent=price/n*qty
+                else: equivalent=price/n*effective_qty
                 row['comparison']=float(equivalent)
                 rec=(equivalent+dec(settings['pack']))/(1-rate)
                 rec=max(dec(settings['minimum']), (rec/dec(settings['round'])).to_integral_value(rounding=ROUND_CEILING)*dec(settings['round']))
