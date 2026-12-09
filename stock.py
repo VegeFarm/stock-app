@@ -12,6 +12,44 @@ def fmt_qty_no_zero(x):
         return str(x)
 
 
+def _bulk_ordered_names(cfg):
+    """Display order only: never mutate the matching product list."""
+    names = list(dict.fromkeys(str(p.get("name", "")).strip()
+                              for p in cfg.get("products", [])
+                              if str(p.get("name", "")).strip()))
+    available = set(names)
+    saved = cfg.get("product_order")
+    if not isinstance(saved, list):
+        saved = []
+    ordered = list(dict.fromkeys(n for n in saved if isinstance(n, str) and n in available))
+    seen = set(ordered)
+    return ordered + [n for n in names if n not in seen]
+
+
+def _bulk_sort_order(names, ranks):
+    """Moving up wins a tie; moving down follows the original occupant."""
+    from decimal import Decimal, InvalidOperation
+    if len(names) != len(ranks) or len(set(names)) != len(names):
+        raise ValueError("상품 목록이 변경되었습니다. 다시 시도해 주세요.")
+    items = []
+    for old, (name, value) in enumerate(zip(names, ranks), 1):
+        try:
+            rank = Decimal(str(value))
+            if not rank.is_finite() or rank != rank.to_integral_value() or not 1 <= rank <= len(names):
+                raise ValueError
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValueError(f"{name}: 1~{len(names)} 사이의 정수 순서를 입력해 주세요.") from None
+        items.append((int(rank), 0 if rank < old else 2 if rank > old else 1, old, name))
+    return [item[3] for item in sorted(items)]
+
+
+def _bulk_reorder_draft(df, names):
+    """Keep unsaved manual quantities/notes by name when rows move."""
+    values = {str(r["상품"]): r for _, r in df.iterrows()}
+    return {n: {c: values[n].get(c, "") for c in ("입력수량", "참고수량")}
+            for n in names if n in values}
+
+
 def render_bulk_stock_page():
     import io
     import json
@@ -657,8 +695,13 @@ def render_bulk_stock_page():
         actions_raw: List[Dict[str, Any]] = []
         missing: List[Dict[str, Any]] = []
 
-        for base, qty in inputs.items():
-            qty = float(qty or 0.0)
+        calculation_names = list(dict.fromkeys(
+            [str(p.get("name", "")).strip() for p in cfg.get("products", [])] + list(inputs)
+        ))
+        for base in calculation_names:
+            if base not in inputs:
+                continue
+            qty = float(inputs[base] or 0.0)
             if qty == 0:
                 continue
 
@@ -1444,7 +1487,14 @@ def render_bulk_stock_page():
                     st.session_state.last_apply_result = None
 
 
-            st.subheader("입력할 수량")
+            title_col, order_col = st.columns([3, 1], gap="small")
+            with title_col:
+                st.subheader("입력할 수량")
+            with order_col:
+                if st.button("↕ 상품 순서 변경", key="bulk_order_toggle", use_container_width=True):
+                    st.session_state["bulk_order_open"] = not st.session_state.get("bulk_order_open", False)
+            if st.session_state.pop("bulk_order_saved_notice", False):
+                st.success("상품 순서를 저장했습니다.")
             prod_list = cfg.get("products", [])
             if not prod_list:
                 st.info("상품목록이 비어있습니다. 사이드바의 '상품목록 관리'에서 상품을 먼저 추가하세요.")
@@ -1457,11 +1507,25 @@ def render_bulk_stock_page():
                     except Exception:
                         stock_map = {}
 
-                current_names = [str(p.get("name", "")).strip() for p in prod_list if str(p.get("name", "")).strip()]
+                current_names = _bulk_ordered_names(cfg)
                 if not current_names:
                     st.info("상품목록이 비어있습니다. 사이드바의 '상품목록 관리'에서 상품을 먼저 추가하세요.")
                 else:
-                                # 입력값은 '✅ 엑셀에 적용하기'를 눌렀을 때만 확정(저장)됩니다.
+                    order_save_clicked = False
+                    order_edit = None
+                    if st.session_state.get("bulk_order_open", False):
+                        order_sig = hashlib.md5(json.dumps(current_names, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+                        with st.form(f"bulk_order_form_{order_sig}"):
+                            st.caption("원하는 위치의 번호를 입력하세요. 번호가 겹치면 이동 방향에 따라 배치하고, 저장 후 1번부터 자동 정렬합니다.")
+                            order_df = pd.DataFrame({"순서": list(range(1, len(current_names) + 1)), "상품명": current_names})
+                            order_edit = st.data_editor(
+                                order_df, key=f"bulk_order_editor_{order_sig}",
+                                hide_index=True, use_container_width=True, num_rows="fixed",
+                                disabled=["상품명"],
+                                column_config={"순서": st.column_config.NumberColumn("순서", min_value=1, max_value=len(current_names), step=1, format="%d", required=True)},
+                            )
+                            order_save_clicked = st.form_submit_button("💾 상품 순서 저장", use_container_width=True)
+                    # 입력값은 '✅ 엑셀에 적용하기'를 눌렀을 때만 확정(저장)됩니다.
                     def _align_qty_df(_df: pd.DataFrame, _names: List[str]) -> pd.DataFrame:
                         try:
                             if _df is not None and not _df.empty and "상품" in _df.columns and "입력수량" in _df.columns:
@@ -1503,7 +1567,15 @@ def render_bulk_stock_page():
 
                     # 상품목록이 변경되면 편집 상태를 초기화하기 위해 key를 변경합니다.
                     _sig = hashlib.md5(("|".join(current_names)).encode("utf-8")).hexdigest()[:10]
-                    _editor_key = f"qty_editor_{_sig}"
+                    _order_rev = st.session_state.get("bulk_order_revision", 0)
+                    _editor_key = f"qty_editor_{_sig}" + (f"_{_order_rev}" if _order_rev else "")
+                    # On a reorder, use the previous editable values as the new editor base.
+                    # The base stays fixed for this widget key so Streamlit row deltas are not applied twice.
+                    _draft = st.session_state.get("bulk_order_draft") or {}
+                    if _draft.get("key") == _editor_key:
+                        _draft_values = _draft.get("values", {})
+                        for _col in ("입력수량", "참고수량"):
+                            df_view[_col] = [_draft_values.get(n, {}).get(_col, v) for n, v in zip(df_view["상품"], df_view[_col])]
 
 
                     # data_editor가 rerun 때 값이 사라지는 것을 방지:
@@ -1539,6 +1611,33 @@ def render_bulk_stock_page():
                         },
                     )
 
+
+                    if order_save_clicked:
+                        try:
+                            # Verify the read-only name column before using the positional ranks.
+                            if order_edit is None or order_edit["상품명"].tolist() != current_names:
+                                raise ValueError("상품 목록이 변경되었습니다. 다시 시도해 주세요.")
+                            new_order = _bulk_sort_order(current_names, order_edit["순서"].tolist())
+                            # Reload latest config to avoid overwriting unrelated changes in another session.
+                            latest_cfg = load_config()
+                            if _bulk_ordered_names(latest_cfg) != current_names:
+                                raise ValueError("다른 화면에서 상품 목록 또는 순서를 변경했습니다. 다시 시도해 주세요.")
+                            latest_cfg["product_order"] = new_order
+                            save_config(latest_cfg)
+                        except Exception as e:
+                            st.error(f"상품 순서 저장 실패: {e}")
+                        else:
+                            if new_order != current_names:
+                                new_sig = hashlib.md5(("|".join(new_order)).encode("utf-8")).hexdigest()[:10]
+                                new_rev = _order_rev + 1
+                                st.session_state["bulk_order_revision"] = new_rev
+                                st.session_state["bulk_order_draft"] = {
+                                    "key": f"qty_editor_{new_sig}_{new_rev}",
+                                    "values": _bulk_reorder_draft(df_edit, new_order),
+                                }
+                            st.session_state["bulk_order_open"] = False
+                            st.session_state["bulk_order_saved_notice"] = True
+                            st.rerun()
 
                     # 참고수량은 표에서 편집할 수 있지만, **💾 참고수량 저장**을 눌러야만 설정에 저장됩니다.
 
@@ -1718,7 +1817,7 @@ def render_bulk_stock_page():
                     try:
                         df_products = fetch_naver_products_df()
                         stock_map = compute_stock_display_map_from_df(df_products, cfg)
-                        current_names = [str(p.get("name", "")).strip() for p in cfg.get("products", []) if str(p.get("name", "")).strip()]
+                        current_names = _bulk_ordered_names(cfg)
                         base_update_id = _get_latest_update_id()
                         message_text = build_current_stock_message(current_names, stock_map)
                         template_text = build_input_template_message(current_names)
@@ -1990,6 +2089,8 @@ def render_bulk_stock_page():
                 cleaned.append({"name": name, "keyword": kw})
 
             cfg["products"] = cleaned
+            # Prune deleted names and append new names without altering matching order.
+            cfg["product_order"] = _bulk_ordered_names(cfg)
             # drop rules of deleted products
             rules = cfg.get("rules", {}) or {}
             rules = {k: v for k, v in rules.items() if k in {p["name"] for p in cleaned}}
