@@ -444,17 +444,37 @@ def _price_group_rows(results,mp):
     return out
 
 
+def _price_display_columns(frame, columns):
+    """Keep numeric columns numeric; format mixed-category strings separately."""
+    config={}
+    for col in columns:
+        if any(isinstance(v,str) for v in frame[col]):
+            def format_mixed(v):
+                if pd.isna(v): return '—'
+                if isinstance(v,str):
+                    return ' / '.join('—' if part.strip()=='—' else f'{int(part.strip()):,d}' for part in v.split(' / '))
+                return f'{int(v):,d}'
+            frame[col]=frame[col].map(format_mixed)
+        else:
+            # Nullable integer keeps empty cells empty without converting prices to floats.
+            frame[col]=pd.array(frame[col],dtype='Int64')
+            config[col]=st.column_config.NumberColumn(format='%,d')
+    return config
+
+
 def _price_group_frame(groups):
     columns=['옵션명','현재 판매가','추천가','적용 판매가','옵션 추가금액','결과','확인 내용']
     frame=pd.DataFrame([g['record'] for g in groups],columns=columns)
-    # Mixed legacy prices use strings so Streamlit's Arrow conversion is stable.
-    for col in ('현재 판매가','추천가','옵션 추가금액'):
-        if any(isinstance(v,str) for v in frame[col]):
-            frame[col]=frame[col].map(lambda v: '—' if pd.isna(v) else str(v))
+    config=_price_display_columns(frame,('현재 판매가','추천가','적용 판매가','옵션 추가금액'))
     def style_row(r):
         color=groups[r.name]['color']
         return ['color: '+color if c=='추천가' and color else '' for c in frame.columns]
-    return frame.style.apply(style_row,axis=1)
+    return frame.style.apply(style_row,axis=1),config
+
+
+def _show_price_group_frame(groups):
+    styled,config=_price_group_frame(groups)
+    st.dataframe(styled,hide_index=True,use_container_width=True,column_config=config)
 
 
 def _price_reference_rows(results):
@@ -502,24 +522,26 @@ def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
         st.caption('전시중지 목록은 가격책정 규칙에서 관리합니다. 재고 0 상품도 기준에 포함합니다.')
     groups=_price_group_rows(results,mp)
     st.caption(f'{len(groups)}개 상품 · 원본 {len(results)}개 옵션 / 동일 상품은 카테고리와 관계없이 한 번만 표시합니다.')
-    st.dataframe(_price_group_frame(groups),hide_index=True,use_container_width=True)
+    _show_price_group_frame(groups)
     st.caption('추천가 글씨: 하늘색 = 인상, 연분홍 = 인하, 기본색 = 동일 또는 비교 불가')
     refs=_price_reference_rows(results)
     with st.expander(f'📋 기준 일반상품 ({len(refs)}개)',expanded=False):
-        if refs: st.dataframe(pd.DataFrame(refs),hide_index=True,use_container_width=True)
+        if refs:
+            ref_frame=pd.DataFrame(refs)
+            ref_config=_price_display_columns(ref_frame,('기준판매가',))
+            st.dataframe(ref_frame,hide_index=True,use_container_width=True,column_config=ref_config)
         else: st.caption('선정된 기준 일반상품 없음')
     for status,emoji in [('상한선 적용','📋'),('확인 필요','⚠️')]:
         group=[g for g in groups if g['status']==status]
         with st.expander(f'{emoji} {"상한선 적용 상품" if status=="상한선 적용" else "가격 확인 필요 상품"} ({len(group)}개 상품)',expanded=False):
-            if group: st.dataframe(_price_group_frame(group),hide_index=True,use_container_width=True)
+            if group: _show_price_group_frame(group)
             else: st.caption('해당 상품 없음')
     st.caption('확인 필요 상품은 현재가를 유지합니다. 현재가가 서로 다른 상품은 공통 적용가를 직접 입력하세요. 빈칸은 변경하지 않습니다.')
     frame=pd.DataFrame([{'옵션명':g['record']['옵션명'],'현재 판매가':g['record']['현재 판매가'],'적용 판매가':g['editor_price']} for g in groups],columns=['옵션명','현재 판매가','적용 판매가'])
-    if any(isinstance(v,str) for v in frame['현재 판매가']):
-        frame['현재 판매가']=frame['현재 판매가'].map(lambda v:'—' if pd.isna(v) else str(v))
-    frame['적용 판매가']=pd.array(frame['적용 판매가'],dtype='Int64')
+    price_columns=_price_display_columns(frame,('현재 판매가','적용 판매가'))
+    price_columns['적용 판매가']=st.column_config.NumberColumn(min_value=0,step=10,required=False,format='%,d')
     with st.expander('💰 추천가 반영 및 개별 가격 수정',expanded=False):
-        edited=st.data_editor(frame,hide_index=True,disabled=['옵션명','현재 판매가'],num_rows='fixed',key='market_price_group_ed_'+token,use_container_width=True,column_config={'적용 판매가':st.column_config.NumberColumn(min_value=0,step=10,required=False,format='%d')})
+        edited=st.data_editor(frame,hide_index=True,disabled=['옵션명','현재 판매가'],num_rows='fixed',key='market_price_group_ed_'+token,use_container_width=True,column_config=price_columns)
         try: prices=_price_group_edits(groups,edited['적용 판매가'],mp)
         except ValueError as e: st.warning(str(e)); return
         changed=[r for r in results if prices.get((r['product'],r['id']),r['current'])!=r['current']]

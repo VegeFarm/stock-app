@@ -27,11 +27,12 @@ def _bulk_ordered_names(cfg):
 
 
 def _bulk_sort_order(names, ranks):
-    """Moving up wins a tie; moving down follows the original occupant."""
+    """Reserve all explicitly changed positions, then fill gaps in old order."""
     from decimal import Decimal, InvalidOperation
     if len(names) != len(ranks) or len(set(names)) != len(names):
         raise ValueError("상품 목록이 변경되었습니다. 다시 시도해 주세요.")
-    items = []
+    reserved = {}
+    remaining = []
     for old, (name, value) in enumerate(zip(names, ranks), 1):
         try:
             rank = Decimal(str(value))
@@ -39,8 +40,16 @@ def _bulk_sort_order(names, ranks):
                 raise ValueError
         except (InvalidOperation, ValueError, TypeError):
             raise ValueError(f"{name}: 1~{len(names)} 사이의 정수 순서를 입력해 주세요.") from None
-        items.append((int(rank), 0 if rank < old else 2 if rank > old else 1, old, name))
-    return [item[3] for item in sorted(items)]
+        rank = int(rank)
+        if rank == old:
+            remaining.append(name)
+        else:
+            if rank in reserved:
+                raise ValueError(f"{rank}번에 '{reserved[rank]}' 상품과 '{name}' 상품을 동시에 지정했습니다. 서로 다른 번호를 입력해 주세요.")
+            reserved[rank] = name
+    unchanged = iter(remaining)
+    return [reserved[pos] if pos in reserved else next(unchanged)
+            for pos in range(1, len(names) + 1)]
 
 
 def _bulk_reorder_draft(df, names):
@@ -1487,12 +1496,7 @@ def render_bulk_stock_page():
                     st.session_state.last_apply_result = None
 
 
-            title_col, order_col = st.columns([3, 1], gap="small")
-            with title_col:
-                st.subheader("입력할 수량")
-            with order_col:
-                if st.button("↕ 상품 순서 변경", key="bulk_order_toggle", use_container_width=True):
-                    st.session_state["bulk_order_open"] = not st.session_state.get("bulk_order_open", False)
+            st.subheader("입력할 수량")
             if st.session_state.pop("bulk_order_saved_notice", False):
                 st.success("상품 순서를 저장했습니다.")
             prod_list = cfg.get("products", [])
@@ -1511,20 +1515,6 @@ def render_bulk_stock_page():
                 if not current_names:
                     st.info("상품목록이 비어있습니다. 사이드바의 '상품목록 관리'에서 상품을 먼저 추가하세요.")
                 else:
-                    order_save_clicked = False
-                    order_edit = None
-                    if st.session_state.get("bulk_order_open", False):
-                        order_sig = hashlib.md5(json.dumps(current_names, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
-                        with st.form(f"bulk_order_form_{order_sig}"):
-                            st.caption("원하는 위치의 번호를 입력하세요. 번호가 겹치면 이동 방향에 따라 배치하고, 저장 후 1번부터 자동 정렬합니다.")
-                            order_df = pd.DataFrame({"순서": list(range(1, len(current_names) + 1)), "상품명": current_names})
-                            order_edit = st.data_editor(
-                                order_df, key=f"bulk_order_editor_{order_sig}",
-                                hide_index=True, use_container_width=True, num_rows="fixed",
-                                disabled=["상품명"],
-                                column_config={"순서": st.column_config.NumberColumn("순서", min_value=1, max_value=len(current_names), step=1, format="%d", required=True)},
-                            )
-                            order_save_clicked = st.form_submit_button("💾 상품 순서 저장", use_container_width=True)
                     # 입력값은 '✅ 엑셀에 적용하기'를 눌렀을 때만 확정(저장)됩니다.
                     def _align_qty_df(_df: pd.DataFrame, _names: List[str]) -> pd.DataFrame:
                         try:
@@ -1598,6 +1588,40 @@ def render_bulk_stock_page():
                         _prev["재고수량"] = [stock_map.get(n, "") for n in _prev["상품"]]
                         _df_for_editor = _prev[["상품", "입력수량", "재고수량", "참고수량"]]
 
+                    # Match both editable numeric-entry columns with the same width.
+                    entry_column_width = 160
+                    order_save_clicked = False
+                    order_edit = None
+                    if st.session_state.get("bulk_order_open", False):
+                        order_sig = hashlib.md5(json.dumps(current_names, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+                        _, order_panel = st.columns(2, gap="small")
+                        with order_panel:
+                            with st.form(f"bulk_order_form_{order_sig}"):
+                                st.caption("이동할 상품의 번호만 수정하세요. 지정한 위치에 먼저 배치하고, 나머지는 기존 순서대로 채웁니다. 이동할 상품끼리 같은 번호는 지정할 수 없습니다.")
+                                order_df = pd.DataFrame({"순서": list(range(1, len(current_names) + 1)), "상품명": current_names})
+                                order_edit = st.data_editor(
+                                    order_df, key=f"bulk_order_editor_{order_sig}",
+                                    hide_index=True, use_container_width=True, num_rows="fixed",
+                                    disabled=["상품명"],
+                                    column_config={"순서": st.column_config.NumberColumn("순서", width=entry_column_width, min_value=1, max_value=len(current_names), step=1, format="%d", required=True)},
+                                )
+                                order_save_clicked = st.form_submit_button("💾 상품 순서 저장", use_container_width=True)
+
+                    def _toggle_order_panel():
+                        st.session_state["bulk_order_open"] = not st.session_state.get("bulk_order_open", False)
+
+                    # Scope right alignment to this one compact, content-width button.
+                    st.markdown("""<style>
+                        .st-key-bulk_order_toggle_area [data-testid="stButton"] {
+                            display: flex; justify-content: flex-end;
+                        }
+                        .st-key-bulk_order_toggle_area [data-testid="stButton"] > button {
+                            width: fit-content !important; flex: 0 0 auto;
+                        }
+                        </style>""", unsafe_allow_html=True)
+                    with st.container(key="bulk_order_toggle_area"):
+                        st.button("↕ 상품 순서 변경", key="bulk_order_toggle", use_container_width=False, on_click=_toggle_order_panel)
+
                     df_edit = st.data_editor(
                         _df_for_editor,
                         key=_editor_key,
@@ -1605,7 +1629,7 @@ def render_bulk_stock_page():
                         num_rows="fixed",
                         disabled=["상품", "재고수량"],
                         column_config={
-                            "입력수량": st.column_config.TextColumn("입력수량", help="숫자 입력(음수/소수 가능). 예: 3, -2, 1.5"),
+                            "입력수량": st.column_config.TextColumn("입력수량", width=entry_column_width, help="숫자 입력(음수/소수 가능). 예: 3, -2, 1.5"),
                             "재고수량": st.column_config.TextColumn("재고수량", help="업로드한 엑셀 기준, 모든 옵션 재고 합(표시용)"),
                             "참고수량": st.column_config.TextColumn("참고수량", help="메모/참고용 수량(저장 시 유지). 예: 10"),
                         },
