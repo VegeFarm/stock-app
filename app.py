@@ -283,6 +283,34 @@ def save_rules_text(text: str) -> None:
     _atomic_write_text(RULES_FILE, text or "", encoding="utf-8")
 
 
+# 소수 허용 설정도 rules.txt의 주석에 저장합니다.
+# 기존 규칙 파서는 주석을 무시하므로 이전 파일과 호환됩니다.
+_DECIMAL_RULE_PREFIX = "# decimal_options:"
+
+
+def read_rule_decimal_options(text: str, defaults=None) -> dict:
+    options = dict(defaults if defaults is not None else {"pack": False, "box": True})
+    for line in (text or "").splitlines():
+        if not line.strip().startswith(_DECIMAL_RULE_PREFIX):
+            continue
+        try:
+            saved = json.loads(line.strip()[len(_DECIMAL_RULE_PREFIX):])
+            if isinstance(saved, dict):
+                for key in ("pack", "box"):
+                    if isinstance(saved.get(key), bool):
+                        options[key] = saved[key]
+        except (ValueError, TypeError):
+            continue
+    return options
+
+
+def rules_with_decimal_options(text: str, pack: bool, box: bool) -> str:
+    lines = [line for line in (text or "").splitlines()
+             if not line.strip().startswith(_DECIMAL_RULE_PREFIX)]
+    header = _DECIMAL_RULE_PREFIX + " " + json.dumps({"pack": bool(pack), "box": bool(box)})
+    return "\n".join([header, *lines]) + "\n"
+
+
 def parse_rules(text: str):
     pack_rules = {}  # {상품명: {"size_g": float}}
     box_rules = {}   # {상품명: {"size_kg": float}}
@@ -2546,17 +2574,18 @@ def compute_product_totals_from_summary(
             agg[product] = {"grams": totals.get("g", 0.0), "bunch": totals.get("단", 0.0),
                             "counts": {u: v for u, v in totals.items() if u not in ("g", "단")}, "unknown": {}}
     separate = summary_df.attrs.get('market_separate_totals', {})
+    converted = summary_df.attrs.get('market_converted_totals', {})
 
     rows = []
     for product in sorted(agg.keys()):  # 가나다순: 일반상품·장보기 합산 후 최종 정렬
         rows.append({
             "제품명": product,
-            "합계": separate[product] if product in separate else format_total_custom(
+            "합계": separate[product] if product in separate else (fmt_num(converted[product], 2) if product in converted else format_total_custom(
                 product, agg[product],
                 pack_rules, box_rules, ea_rules,
                 allow_decimal_pack=allow_decimal_pack,
                 allow_decimal_box=allow_decimal_box,
-            ),
+            )),
         })
 
     df_long = pd.DataFrame(rows)
@@ -2719,7 +2748,39 @@ def order_summary(base, bundle_units, default_unit):
     return summary
 
 
-def combined_order_summary():
+def _convert_market_mixed_units(name, totals, pack_rules, box_rules, ea_rules,
+                                allow_decimal_pack):
+    """Convert only explicitly configured, unambiguous weight/count mixtures.
+    Return (target quantity, issue). Never guess an inventory unit or weight.
+    """
+    candidates = []
+    for unit, rules, field, scale in (
+        ("팩", pack_rules, "size_g", 1.0),
+        ("박스", box_rules, "size_kg", 1000.0),
+        ("개", ea_rules, "size_g", 1.0),
+    ):
+        if name in rules:
+            size = float(rules[name][field]) * scale
+            if not math.isfinite(size) or size <= 0:
+                return None, "환산 기준값 확인 필요"
+            candidates.append((unit, size))
+    if len(candidates) != 1:
+        return None, "판매 단위 혼용 — 단위별 수량 및 환산 규칙 확인 필요"
+    unit, size = candidates[0]
+    if set(totals) != {"g", unit}:
+        return None, "판매 단위 혼용 — 등록된 환산 규칙으로 변환 불가"
+    quantity = totals[unit] + totals["g"] / size
+    if not math.isfinite(quantity) or quantity < 0:
+        return None, "환산 수량 확인 필요"
+    if unit == "팩" and not allow_decimal_pack and not math.isclose(quantity, round(quantity), rel_tol=0, abs_tol=1e-9):
+        return None, "팩 소수 허용을 체크하거나 주문 수량 확인 필요"
+    if unit == "개" and not math.isclose(quantity, round(quantity), rel_tol=0, abs_tol=1e-9):
+        return None, "개 단위 환산 수량이 정수가 아님 — 확인 필요"
+    return quantity, None
+
+
+def combined_order_summary(pack_rules=None, box_rules=None, ea_rules=None,
+                           allow_decimal_pack=False):
     normal = st.session_state.get("excel_summary_df")
     small = st.session_state.get("market_summary")
     if normal is None and small is None:
@@ -2730,6 +2791,7 @@ def combined_order_summary():
         result = normal.copy()
         result.attrs.pop("market_explicit_totals", None)
         result.attrs.pop("market_separate_totals", None)
+        result.attrs.pop("market_converted_totals", None)
         return result, []
     issues = []
     small = small.copy() if small is not None else pd.DataFrame(columns=["제품명", "구분", "수량"])
@@ -2737,8 +2799,8 @@ def combined_order_summary():
         normal = st.session_state.get("market_normal_summary", normal)
     frames = [x for x in (normal, small) if x is not None and not x.empty]
     combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["제품명", "구분", "수량"])
-    # Never infer a conversion between different sale units. Same-unit orders
-    # still aggregate together; kg/g are normalized by the explicit spec parser.
+    # Convert mixed sale units only using an explicit, unique inventory rule.
+    # Unmatched or ambiguous units still block inventory registration.
     names = set(small["제품명"])
     quantities = defaultdict(lambda: defaultdict(float))
     unknown = defaultdict(lambda: defaultdict(float))
@@ -2751,11 +2813,19 @@ def combined_order_summary():
         except ValueError:
             unknown[name][spec] += qty
     separate = {}
+    converted = {}
     for name in sorted(names):
         totals = quantities[name]
         if len(totals) > 1 or unknown[name]:
-            if len(totals) > 1:
-                issues.append(f"{name}: 판매 단위 혼용 — 단위별 수량 확인 필요")
+            if len(totals) > 1 and not unknown[name]:
+                quantity, issue = _convert_market_mixed_units(
+                    name, totals, pack_rules or {}, box_rules or {}, ea_rules or {},
+                    allow_decimal_pack,
+                )
+                if issue is None:
+                    converted[name] = quantity
+                    continue
+                issues.append(f"{name}: {issue}")
             if unknown[name]:
                 issues.append(f"{name}: 판매 규격 확인 필요")
             parts = [f"{value:g}{unit}" for unit, value in sorted(totals.items())]
@@ -2763,6 +2833,7 @@ def combined_order_summary():
             separate[name] = " + ".join(parts)
     combined.attrs["market_explicit_totals"] = {name: dict(values) for name, values in quantities.items()}
     combined.attrs["market_separate_totals"] = separate
+    combined.attrs["market_converted_totals"] = converted
     bad = st.session_state.get("market_order_issues")
     if bad is not None and not bad.empty:
         issues.append("장보기 미매칭/규격 누락: " + ", ".join(bad["상품명"].astype(str).unique()))
@@ -3645,10 +3716,10 @@ def render_product_totals_page():
     st.title("🧾 제품별 합계 (PACK/BOX/EA 규칙 적용)")
     st.caption("PDF 업로드 없이, 엑셀 결과(제품별 개수)를 기반으로 자동 계산합니다.")
 
-    summary_df, market_issues = combined_order_summary()
     default_unit = st.session_state.get("excel_default_unit", "개")
 
-    if summary_df is None or len(summary_df) == 0:
+    summaries = (st.session_state.get("excel_summary_df"), st.session_state.get("market_summary"))
+    if not any(df is not None and not df.empty for df in summaries):
         st.info("먼저 [📥 엑셀 업로드] 페이지에서 엑셀을 업로드해 주세요.")
         if st.button("📥 엑셀 업로드로 이동", use_container_width=True):
             st.session_state["page"] = "excel_results"
@@ -3659,13 +3730,25 @@ def render_product_totals_page():
     if "rules_text" not in st.session_state:
         st.session_state["rules_text"] = load_rules_text()
 
-    allow_decimal_pack = False
-    allow_decimal_box = True
+    # 위젯 키는 페이지 이동 시 정리될 수 있으므로 별도 세션 키에 보관합니다.
+    decimal_key = "product_total_decimal_options"
+    if decimal_key not in st.session_state:
+        st.session_state[decimal_key] = read_rule_decimal_options(st.session_state["rules_text"])
+
+    def _remember_decimal_options():
+        st.session_state[decimal_key] = {
+            "pack": bool(st.session_state["allow_decimal_pack"]),
+            "box": bool(st.session_state["allow_decimal_box"]),
+        }
+
+    for widget_key, option_key in (("allow_decimal_pack", "pack"), ("allow_decimal_box", "box")):
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = st.session_state[decimal_key][option_key]
 
     with st.sidebar:
         st.subheader("⚙️ 제품별 합계 표현 규칙")
 
-        with st.expander("🧩 PACK/BOX/EA 규칙", expanded=False):
+        with st.expander("🧩 PACK/BOX/EA 규칙", expanded=True):
             # 콜백은 위젯이 다시 생성되기 전에 실행됩니다.
             # 업로드 파일을 매번 적용하면 이후 수정한 규칙을 덮어쓰므로
             # 파일이 변경된 시점에만 규칙을 반영합니다.
@@ -3673,17 +3756,27 @@ def render_product_totals_page():
                 uploaded = st.session_state.get("rules_uploader")
                 if uploaded is not None:
                     st.session_state["rules_text"] = uploaded.getvalue().decode("utf-8", errors="ignore")
+                    options = read_rule_decimal_options(
+                        st.session_state["rules_text"], st.session_state[decimal_key]
+                    )
+                    st.session_state[decimal_key] = options
+                    st.session_state["allow_decimal_pack"] = options["pack"]
+                    st.session_state["allow_decimal_box"] = options["box"]
 
             st.file_uploader(
-                "rules.txt 업로드(선택)", type=["txt"], key="rules_uploader",
+                "규칙 업로드", type=["txt"], key="rules_uploader",
                 on_change=_apply_uploaded_rules,
             )
 
             st.text_area("규칙", key="rules_text", height=260)
 
             colA, colB = st.columns(2)
-            allow_decimal_pack = colA.checkbox("팩 소수 허용", value=False, key="allow_decimal_pack")
-            allow_decimal_box = colB.checkbox("박스 소수 허용", value=True, key="allow_decimal_box")
+            allow_decimal_pack = colA.checkbox(
+                "팩 소수 허용", key="allow_decimal_pack", on_change=_remember_decimal_options
+            )
+            allow_decimal_box = colB.checkbox(
+                "박스 소수 허용", key="allow_decimal_box", on_change=_remember_decimal_options
+            )
 
             def _apply_product_total_rule():
                 # 폼 제출 콜백에서 이번에 입력한 값을 직접 읽습니다.
@@ -3715,22 +3808,29 @@ def render_product_totals_page():
                 else:
                     st.warning(message)
 
+            # 저장과 백업에 동일한 설정을 포함합니다. 생성된 위젯 키는 수정하지 않습니다.
+            rules_to_save = rules_with_decimal_options(
+                st.session_state["rules_text"], allow_decimal_pack, allow_decimal_box
+            )
             col1, col2 = st.columns(2)
             if col1.button("규칙 저장", key="save_rules_txt"):
                 try:
-                    save_rules_text(st.session_state["rules_text"])
+                    save_rules_text(rules_to_save)
                     st.success("rules.txt 저장 완료!")
                 except Exception as e:
                     st.error(f"저장 실패: {e}")
 
             col2.download_button(
                 "규칙 백업",
-                data=st.session_state["rules_text"].encode("utf-8"),
+                data=rules_to_save.encode("utf-8"),
                 file_name="rules.txt",
                 mime="text/plain",
             )
 
     pack_rules, box_rules, ea_rules = parse_rules(st.session_state["rules_text"])
+    summary_df, market_issues = combined_order_summary(
+        pack_rules, box_rules, ea_rules, allow_decimal_pack=allow_decimal_pack,
+    )
 
     # (2) 엑셀 요약 기반으로 제품별 합계 계산
     df_long, df_wide = compute_product_totals_from_summary(
@@ -3743,7 +3843,15 @@ def render_product_totals_page():
         default_unit=default_unit,
     )
 
-    st.session_state["last_sum_df_long"] = df_long.copy()
+    register_df = df_long.copy()
+    # 표시용 2자리 수량과 달리, 새 혼용 환산 결과는 등록 시 원래 수량을 유지합니다.
+    converted = summary_df.attrs.get("market_converted_totals", {})
+    if converted:
+        for idx, name in register_df["제품명"].items():
+            if name in converted:
+                from decimal import Decimal
+                register_df.at[idx, "합계"] = format(Decimal(str(converted[name])), "f")
+    st.session_state["last_sum_df_long"] = register_df
     if market_issues:
         st.warning("장보기 확인 필요: " + " / ".join(market_issues))
         st.caption("누락을 방지하기 위해 재고등록을 잠시 비활성화합니다.")
