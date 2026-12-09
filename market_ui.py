@@ -343,25 +343,34 @@ def render_pricing(cfg,a):
             changed=bool(existing and u is not None and existing['method']!='proportional' and (u,q)!=(old['unit'],mp.dec(old['qty'])))
             if spec_error: st.warning(spec_error)
             elif changed: st.warning(f"판매 규격 변경: {old['qty']:g}{old['unit']} → {q:g}{u}. 예외 설정값을 확인하고 상품별 규칙을 다시 저장하세요. 저장 전까지 자동 가격 변경을 보류합니다.")
-            with st.form('market_price_product_'+name):
-                c1,c2=st.columns(2)
-                with c1:
-                    st.text_input('장보기 적용 규격 수량',value=str(int(q)) if q is not None else '—',disabled=True)
-                with c2:
-                    st.text_input('장보기 적용 규격 단위',value=u or '—',disabled=True)
-                st.caption('판매 규격은 상품목록 관리에서 자동으로 가져옵니다. 예외 규격 변경 시 확인 후 다시 저장하세요.')
-                st.divider()
-                methods={'proportional':'기본 규칙 적용 (자동 선정)','weight':'지정 중량 기준','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
-                method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k])
-                amount=st.number_input('예외 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=1,value=max(1,mp.integer_display(old['amount'])),step=1,format='%d')
-                if mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
+            # Outside a form so changing the method immediately changes the editable field.
+            # Include the saved rule and live spec in the key to reset stale widget state
+            # when a rule is saved/deleted or the catalog is refreshed.
+            from hashlib import sha256
+            identity=sha256(json.dumps([name,old,u,str(q)],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+            key='market_price_product_'+identity
+            c1,c2=st.columns(2)
+            with c1:
+                st.text_input('장보기 적용 규격 수량',value=str(int(q)) if q is not None else '—',disabled=True,key=key+'_qty')
+            with c2:
+                st.text_input('장보기 적용 규격 단위',value=u or '—',disabled=True,key=key+'_unit')
+            st.caption('판매 규격은 상품목록 관리에서 자동으로 가져옵니다. 예외 규격 변경 시 확인 후 다시 저장하세요.')
+            st.divider()
+            methods={'proportional':'기본 규칙 적용 (자동 선정)','weight':'지정 중량 기준','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
+            method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k],key=key+'_method')
+            if method=='proportional':
+                amount=int(q) if q is not None else None
+                st.text_input('예외 설정값',value=str(amount) if amount is not None else '—',disabled=True,key=key+'_automatic_amount')
+                st.caption('기본 규칙은 상품목록의 판매 규격을 자동으로 사용합니다.')
+            else:
+                # Do not carry a number from a different pricing method into a new exception.
+                initial=max(1,mp.integer_display(old['amount'])) if method==old['method'] else None
+                amount=st.number_input('예외 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
+                if method==old['method'] and mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
                     st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
-                if st.form_submit_button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error)):
-                    rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount}
-                    cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
-            if existing and st.button('선택 상품 기본 규칙으로 되돌리기',key='market_price_delete_'+name):
-                updated=[{**r,'method':'proportional'} if r['name']==existing['name'] else r for r in conf['rules']]
-                cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
+            if st.button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error) or amount is None or q is None,key=key+'_save'):
+                rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount}
+                cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
     with right:
         labels={'weight':'지정 중량','ratio':'판매가 비율','fixed':'고정 판매가'}
         exceptions=[r for r in conf['rules'] if r['method']!='proportional']
@@ -379,6 +388,17 @@ def render_pricing(cfg,a):
                             spec='—'; status=str(e)
                         records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']],'설정값':max(1,mp.integer_display(r['amount'])),'상태':status})
                     st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True)
+                    # Deletion belongs to the registered exceptions list, including
+                    # exceptions for products no longer in the catalog.
+                    from hashlib import sha256
+                    delete_names=sorted(r['name'] for r in exceptions)
+                    delete_key='market_price_exception_delete_'+sha256(json.dumps(delete_names,ensure_ascii=False).encode()).hexdigest()[:20]
+                    target=st.selectbox('삭제할 예외 규칙',delete_names,index=None,placeholder='상품 선택',key=delete_key+'_name')
+                    if st.button('선택 예외 규칙 삭제',key=delete_key+'_button',use_container_width=True,disabled=target not in delete_names):
+                        # Keep reference metadata used by the existing default pricing
+                        # logic, but deactivate the exception completely.
+                        updated=[{**r,'method':'proportional'} if r['name']==target else r for r in conf['rules']]
+                        cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
                 else: st.caption('등록된 예외 규칙 없음')
 
 
