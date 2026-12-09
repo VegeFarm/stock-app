@@ -405,7 +405,13 @@ def render_categories(cfg,a):
 
 def render_pricing(cfg,a):
     import market_pricing as mp
-    conf=mp.validate(cfg.get('pricing',{})); settings=conf['settings']
+    raw_pricing=cfg.get('pricing',{})
+    conf=mp.validate(raw_pricing); settings=conf['settings']
+    migrated=[r['name'] for r in raw_pricing.get('rules',[]) if r.get('method')=='weight']
+    if migrated:
+        st.info('기존 지정 중량 규칙을 기본 자동 계산으로 전환했습니다: '+', '.join(migrated)+'. 판매 단위 환산 기준에 따라 추천가가 달라질 수 있습니다.')
+        if st.button('전환 내용 저장',key='market_save_weight_migration'):
+            cfg['pricing']=conf; _save(cfg)
     st.caption('동일 상품의 최소 판매 규격을 자동으로 선택합니다. 품절(재고 0)도 포함하며, 전시중지 상품은 아래 제외 목록에서 관리하세요. 설정 저장만으로 판매가는 변경되지 않습니다.')
     with st.form('market_pricing_settings'):
         st.markdown('#### 기본 가격책정 설정')
@@ -436,7 +442,7 @@ def render_pricing(cfg,a):
                 else:
                     cfg['pricing']=mp.validate({**conf,'excluded':ids}); _save(cfg)
     st.markdown('#### 상품별 가격책정 규칙 (예외 설정)')
-    st.caption('기본 규칙은 판매 단위 환산 및 제품별 합계 표현 규칙을 참조하여 최소 판매 규격을 선정합니다. 지정 중량·판매가 비율·고정가는 예외가 필요할 때만 설정하세요. 고정 판매가는 일반상품 없이도 적용됩니다.')
+    st.caption('기본 규칙은 판매 단위 환산 및 제품별 합계 표현 규칙을 참조하여 최소 판매 규격을 선정합니다. 판매가 비율·고정가는 예외가 필요할 때만 설정하세요. 고정 판매가는 일반상품 없이도 적용됩니다.')
     items,matcher=_catalog(cfg,a)
     catalog_rows=mp.rule_catalog_rows(items,conf['rules'],matcher)
     groups=market.catalog_groups(items)
@@ -475,7 +481,7 @@ def render_pricing(cfg,a):
             st.text_input('장보기 적용 규격 단위',value=u or '—',disabled=True,key=key+'_unit')
         st.caption('판매 규격은 상품목록 관리에서 자동으로 가져옵니다. 예외 규격 변경 시 확인 후 다시 저장하세요.')
         st.divider()
-        methods={'proportional':'기본 규칙 적용 (자동 선정)','weight':'지정 중량 기준','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
+        methods={'proportional':'기본 규칙 적용 (자동 선정)','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
         method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k],key=key+'_method')
         if method=='proportional':
             amount=int(q) if q is not None else None
@@ -484,7 +490,7 @@ def render_pricing(cfg,a):
         else:
             # Do not carry a number from a different pricing method into a new exception.
             initial=max(1,mp.integer_display(old['amount'])) if method==old['method'] else None
-            amount=st.number_input('예외 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
+            amount=st.number_input('예외 설정값 (나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
             if method=='fixed': st.caption('기준 일반상품이 없어도 입력한 가격을 그대로 적용합니다. 배송비 가산·반올림 없이 최소 판매가 및 옵션가 한도만 검사합니다.')
             if method==old['method'] and mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
                 st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
@@ -494,7 +500,7 @@ def render_pricing(cfg,a):
         if st.button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error) or amount is None or q is None,key=key+'_save'):
             rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount,'reference_product':ref}
             cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
-    labels={'proportional':'기본 규칙 적용','weight':'지정 중량','ratio':'판매가 비율','fixed':'고정 판매가'}
+    labels={'proportional':'기본 규칙 적용','ratio':'판매가 비율','fixed':'고정 판매가'}
     exceptions=[r for r in conf['rules'] if r['method']!='proportional']
     st.markdown(f'#### 등록된 예외 규칙 ({len(exceptions)}종)')
     if not exceptions:
@@ -507,19 +513,29 @@ def render_pricing(cfg,a):
             status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '규격 변경 — 확인 필요'
         except ValueError as e:
             spec='—'; status=str(e)
-        records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']], '설정값':r['amount'], '기준 일반상품번호':r.get('reference_product',''), '상태':status,'규격 확인':False})
+        records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']], '설정값':r['amount'], '기준 일반상품번호':r.get('reference_product',''), '상태':status,'규격 확인':False,'삭제':False})
     from hashlib import sha256
     table_key='market_price_exceptions_'+sha256(json.dumps([conf['rules'],records],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
-    st.caption('표에서 방식·설정값을 직접 수정하세요. 기본 규칙 적용으로 바꾸면 예외가 해제됩니다. 판매가 비율은 필요할 때 기준 일반상품번호를 입력하세요. 규격이 변경된 행은 확인 체크 후 저장하세요.')
+    st.caption('표에서 방식·설정값을 직접 수정하세요. 삭제할 행은 맨 오른쪽 삭제에 체크하세요. 삭제하면 해당 상품은 기본 자동 계산으로 전환됩니다. 판매가 비율은 필요할 때 기준 일반상품번호를 입력하고, 변경된 규격은 확인 체크 후 저장하세요.')
     with st.form(table_key+'_form'):
         edited=st.data_editor(pd.DataFrame(records),hide_index=True,num_rows='fixed',use_container_width=True,key=table_key+'_editor',height=min(650,38+35*len(records)),disabled=['상품명','장보기 규격','상태'],column_config={
             '방식':st.column_config.SelectboxColumn(options=list(labels.values()),required=True),
             '설정값':st.column_config.NumberColumn(min_value=1,step=1,required=True),
             '기준 일반상품번호':st.column_config.TextColumn(help='판매가 비율 방식만 사용'),
-            '규격 확인':st.column_config.CheckboxColumn(help='변경된 판매 규격 확인 후 체크')})
-        if st.form_submit_button('💾 예외 규칙 변경사항 저장',use_container_width=True):
+            '규격 확인':st.column_config.CheckboxColumn(help='변경된 판매 규격 확인 후 체크'),
+            '삭제':st.column_config.CheckboxColumn(help='체크하면 예외 규칙만 삭제하고 기본 자동 계산으로 전환')})
+        c_save,c_delete=st.columns(2)
+        save_changes=c_save.form_submit_button('💾 예외 규칙 변경사항 저장',use_container_width=True)
+        delete_selected=c_delete.form_submit_button('🗑️ 선택한 예외 규칙 삭제',use_container_width=True)
+        st.caption('선택 삭제 버튼은 체크한 예외만 삭제하며, 다른 행의 미저장 수정은 반영하지 않습니다.')
+        if save_changes or delete_selected:
             try:
-                updated=mp.edit_exception_rules(conf['rules'],records,edited.to_dict('records'),catalog_rows,labels)
+                edited_rows=edited.to_dict('records')
+                if delete_selected:
+                    selected={r['상품명'] for r in edited_rows if r.get('삭제',False)}
+                    if not selected: raise ValueError('삭제할 예외 규칙에 체크하세요.')
+                    edited_rows=[{**r,'삭제':r['상품명'] in selected} for r in records]
+                updated=mp.edit_exception_rules(conf['rules'],records,edited_rows,catalog_rows,labels)
                 if updated==conf['rules']: st.info('변경사항이 없습니다.')
                 else:
                     cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
@@ -632,7 +648,7 @@ def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
     conf=mp.validate(cfg.get('pricing',{}))
     rule_text=a['load_rules_text']()
     expression,sale,conversion_errors=a['read_total_unit_rules'](rule_text)
-    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'auto-min-v5-unit-conversion'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'auto-min-v6-unit-conversion-no-weight'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
     cached=st.session_state.get('market_price_result')
     if st.button('자동 가격 계산',use_container_width=True,key='market_price_calculate') or not cached or cached[0]!=token:
         normal,parents=price_inputs
