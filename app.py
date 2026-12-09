@@ -3701,11 +3701,11 @@ def render_product_totals_page():
                 state["product_total_rule_notice"] = (True, "규칙 반영 완료!")
 
             with st.form("add_rule_form", clear_on_submit=False):
-                st.markdown("**규칙 추가/업데이트**")
-                st.selectbox("TYPE", ["팩", "개", "박스"], key="product_total_rule_type")
-                st.text_input("상품명(원본 제품명과 동일)", value="", key="product_total_rule_name")
-                st.text_input("값(PACK=1팩 g, BOX=1박스 kg, EA=1개 g)", value="", key="product_total_rule_value")
-                st.form_submit_button("추가/업데이트", on_click=_apply_product_total_rule)
+                st.markdown("**규칙 추가/수정**")
+                st.selectbox("단위", ["팩", "개", "박스"], key="product_total_rule_type")
+                st.text_input("상품명", value="", key="product_total_rule_name", help="원본 제품명과 동일하게 입력해 주세요.")
+                st.text_input("기준값 (팩·개: g / 박스: kg)", value="", key="product_total_rule_value")
+                st.form_submit_button("추가/수정", on_click=_apply_product_total_rule)
 
             notice = st.session_state.pop("product_total_rule_notice", None)
             if notice is not None:
@@ -3716,7 +3716,7 @@ def render_product_totals_page():
                     st.warning(message)
 
             col1, col2 = st.columns(2)
-            if col1.button("rules.txt로 저장(로컬용)", key="save_rules_txt"):
+            if col1.button("규칙 저장", key="save_rules_txt"):
                 try:
                     save_rules_text(st.session_state["rules_text"])
                     st.success("rules.txt 저장 완료!")
@@ -3724,7 +3724,7 @@ def render_product_totals_page():
                     st.error(f"저장 실패: {e}")
 
             col2.download_button(
-                "rules.txt 다운로드",
+                "규칙 백업",
                 data=st.session_state["rules_text"].encode("utf-8"),
                 file_name="rules.txt",
                 mime="text/plain",
