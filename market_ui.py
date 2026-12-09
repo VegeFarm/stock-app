@@ -402,6 +402,84 @@ def render_pricing(cfg,a):
                 else: st.caption('등록된 예외 규칙 없음')
 
 
+def _price_group_rows(results,mp):
+    """One visible row per mapped product; retain every source option for export."""
+    grouped={}
+    for r in results:
+        grouped.setdefault(mp.norm(r['name']),[]).append(r)
+    def distinct(values):
+        return list(dict.fromkeys(values))
+    def display(values):
+        vals=distinct(values)
+        if len(vals)==1: return vals[0]
+        return ' / '.join('—' if v is None else str(v) for v in vals)
+    out=[]
+    for members in grouped.values():
+        labels=distinct(market.option_text(r['label']) for r in members)
+        current=distinct(r['current'] for r in members)
+        recommended=distinct(r['recommended'] for r in members)
+        applies=distinct(r['apply'] for r in members)
+        reasons=distinct(r['reason'] for r in members if r['reason'])
+        status='확인 필요' if any(r['status']=='확인 필요' for r in members) else ('상한선 적용' if any(r['status']=='상한선 적용' for r in members) else '정상')
+        # Never silently select one of several different recommendations or quantities.
+        try: spec_conflict=len({market.spec_amount(r['label']) for r in members})>1
+        except ValueError: spec_conflict=len(labels)>1
+        if spec_conflict or len(recommended)>1 or len(applies)>1:
+            status='확인 필요'
+            reasons.append('중복 상품의 판매 규격 또는 가격이 다릅니다. 공통 적용가를 확인하세요.')
+        apply=applies[0] if len(applies)==1 and status!='확인 필요' else None
+        if len(current)>1:
+            reasons.append('카테고리별 현재 판매가 다름')
+        rec=recommended[0] if len(recommended)==1 else None
+        # Only color an unambiguous direction relative to every current price.
+        color=''
+        if rec is not None and all(v is not None for v in current):
+            if all(rec>=v for v in current) and any(rec>v for v in current): color='#38BDF8'
+            elif all(rec<=v for v in current) and any(rec<v for v in current): color='#F4A6C1'
+        out.append({'members':members,'status':status,'color':color,'record':{
+            '옵션명':' / '.join(labels),'현재 판매가':display(current),'추천가':display(recommended),
+            '적용 판매가':apply,'옵션 추가금액':display([apply-r['base'] if apply is not None and r['base'] is not None else None for r in members]),
+            '결과':status,'확인 내용':' / '.join(distinct(reasons))},
+            'editor_price':apply if apply is not None else (current[0] if len(current)==1 else None)})
+    return out
+
+
+def _price_group_frame(groups):
+    columns=['옵션명','현재 판매가','추천가','적용 판매가','옵션 추가금액','결과','확인 내용']
+    frame=pd.DataFrame([g['record'] for g in groups],columns=columns)
+    # Mixed legacy prices use strings so Streamlit's Arrow conversion is stable.
+    for col in ('현재 판매가','추천가','옵션 추가금액'):
+        if any(isinstance(v,str) for v in frame[col]):
+            frame[col]=frame[col].map(lambda v: '—' if pd.isna(v) else str(v))
+    def style_row(r):
+        color=groups[r.name]['color']
+        return ['color: '+color if c=='추천가' and color else '' for c in frame.columns]
+    return frame.style.apply(style_row,axis=1)
+
+
+def _price_reference_rows(results):
+    # A reference can be shared by several categories; display it once.
+    refs={}
+    for r in results:
+        if r['reference']:
+            key=(r['reference'],r['reference_spec'],r['reference_price'])
+            refs.setdefault(key,{'상품명':key[0],'기준규격':key[1],'기준판매가':key[2]})
+    return list(refs.values())
+
+
+def _price_group_edits(groups,values,mp):
+    """Expand a single chosen price to all original option IDs, never their labels."""
+    if len(groups)!=len(values): raise ValueError('가격 편집 목록이 변경되었습니다. 다시 계산하세요.')
+    prices={}
+    for group,v in zip(groups,values):
+        if pd.isna(v): continue
+        d=mp.dec(v)
+        if d!=int(d) or d<0: raise ValueError('적용 판매가는 0 이상의 정수로 입력하세요.')
+        for r in group['members']:
+            prices[(r['product'],r['id'])]=int(d)
+    return prices
+
+
 def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
     import hashlib
     import market_pricing as mp
@@ -418,33 +496,36 @@ def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
     normal,_=price_inputs
     excluded=set(conf['excluded'])
     excluded_rows=[{'상품번호':r['product'],'상품명':r['title']} for r in normal if r['product'] in excluded]
-    with st.expander(f'🚫 이번 수정양식에서 제외된 일반상품 ({len(excluded_rows)}개)',expanded=False):
+    with st.expander(f'🚫 가격책정 제외 상품 ({len(excluded_rows)}개)',expanded=False):
         if excluded_rows: st.dataframe(pd.DataFrame(excluded_rows),hide_index=True,use_container_width=True)
         else: st.caption('제외 목록에 해당하는 일반상품이 없습니다.')
         st.caption('전시중지 목록은 가격책정 규칙에서 관리합니다. 재고 0 상품도 기준에 포함합니다.')
-    def records(rs):
-        return [{'카테고리':r['category'],'상품명':r['name'],'옵션명':r['label'],'기준 일반상품':r['reference'],'기준 규격':r['reference_spec'],'기준 판매가':r['reference_price'],'현재 판매가':r['current'],'추천가':r['recommended'],'적용 판매가':r['apply'],'옵션 추가금액':r['apply']-r['base'] if r['apply'] is not None else None,'결과':r['status'],'확인 내용':r['reason']} for r in rs]
-    st.dataframe(pd.DataFrame(records(results)),hide_index=True,use_container_width=True)
+    groups=_price_group_rows(results,mp)
+    st.caption(f'{len(groups)}개 상품 · 원본 {len(results)}개 옵션 / 동일 상품은 카테고리와 관계없이 한 번만 표시합니다.')
+    st.dataframe(_price_group_frame(groups),hide_index=True,use_container_width=True)
+    st.caption('추천가 글씨: 하늘색 = 인상, 연분홍 = 인하, 기본색 = 동일 또는 비교 불가')
+    refs=_price_reference_rows(results)
+    with st.expander(f'📋 기준 일반상품 ({len(refs)}개)',expanded=False):
+        if refs: st.dataframe(pd.DataFrame(refs),hide_index=True,use_container_width=True)
+        else: st.caption('선정된 기준 일반상품 없음')
     for status,emoji in [('상한선 적용','📋'),('확인 필요','⚠️')]:
-        group=[r for r in results if r['status']==status]
-        with st.expander(f'{emoji} {"상한선 적용 상품" if status=="상한선 적용" else "가격 확인 필요 상품"} ({len(group)}개 옵션)',expanded=False):
-            if group: st.dataframe(pd.DataFrame(records(group)),hide_index=True,use_container_width=True)
+        group=[g for g in groups if g['status']==status]
+        with st.expander(f'{emoji} {"상한선 적용 상품" if status=="상한선 적용" else "가격 확인 필요 상품"} ({len(group)}개 상품)',expanded=False):
+            if group: st.dataframe(_price_group_frame(group),hide_index=True,use_container_width=True)
             else: st.caption('해당 상품 없음')
-    st.caption('확인 필요 상품은 현재가를 유지합니다. 직접 수정하는 경우 해당 가격과 판매 규격을 확인하세요. 중복 카테고리 상품의 판매가는 같아야 합니다.')
-    # A separate editor allows intentional manual overrides without silently changing stock or options.
-    frame=pd.DataFrame([{'카테고리':r['category'],'상품명':r['name'],'옵션명':r['label'],'현재 판매가':r['current'],'적용 판매가':r['apply'] if r['apply'] is not None else r['current']} for r in results])
+    st.caption('확인 필요 상품은 현재가를 유지합니다. 현재가가 서로 다른 상품은 공통 적용가를 직접 입력하세요. 빈칸은 변경하지 않습니다.')
+    frame=pd.DataFrame([{'옵션명':g['record']['옵션명'],'현재 판매가':g['record']['현재 판매가'],'적용 판매가':g['editor_price']} for g in groups],columns=['옵션명','현재 판매가','적용 판매가'])
+    if any(isinstance(v,str) for v in frame['현재 판매가']):
+        frame['현재 판매가']=frame['현재 판매가'].map(lambda v:'—' if pd.isna(v) else str(v))
+    frame['적용 판매가']=pd.array(frame['적용 판매가'],dtype='Int64')
     with st.expander('💰 추천가 반영 및 개별 가격 수정',expanded=False):
-        edited=st.data_editor(frame,hide_index=True,disabled=['카테고리','상품명','옵션명','현재 판매가'],num_rows='fixed',key='market_price_ed_'+token,use_container_width=True,column_config={'적용 판매가':st.column_config.NumberColumn(min_value=0,step=10,required=True)})
-        prices={(r['product'],r['id']):v for r,v in zip(results,edited['적용 판매가']) if not pd.isna(v)}
+        edited=st.data_editor(frame,hide_index=True,disabled=['옵션명','현재 판매가'],num_rows='fixed',key='market_price_group_ed_'+token,use_container_width=True,column_config={'적용 판매가':st.column_config.NumberColumn(min_value=0,step=10,required=False,format='%d')})
+        try: prices=_price_group_edits(groups,edited['적용 판매가'],mp)
+        except ValueError as e: st.warning(str(e)); return
         changed=[r for r in results if prices.get((r['product'],r['id']),r['current'])!=r['current']]
         if not changed: st.caption('변경할 가격이 없습니다.'); return
-        groups={}
-        for r in results: groups.setdefault(mp.norm(r['name']),[]).append(r)
-        for group in groups.values():
-            if len(group)>1 and any(r in changed for r in group) and len({prices.get((r['product'],r['id']),r['current']) for r in group})!=1:
-                st.warning('중복 카테고리 가격 불일치: '+group[0]['name']); return
         fingerprint=hashlib.sha256(repr(sorted(prices.items())).encode()).hexdigest()[:16]
-        st.caption(f'{len(changed)}개 옵션 가격 변경 예정. 다운로드 후 판매자센터에서 반영하세요.')
+        st.caption(f'{len(changed)}개 옵션 가격 변경 예정. 동일 상품은 모든 카테고리에 같은 판매가를 적용합니다. 다운로드 후 판매자센터에서 반영하세요.')
         if st.checkbox('가격과 옵션가 한도를 확인했습니다.',key='market_price_confirm_'+token+fingerprint):
             wb=load_workbook(io.BytesIO(f.getvalue()))
             try:
