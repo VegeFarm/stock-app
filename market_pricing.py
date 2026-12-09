@@ -228,32 +228,35 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None):
         row={'product':p,'id':str(o['id']),'category':o['category'],'name':display if matched else raw_name(o['label']), 'label':o['label'],'current':cur,'recommended':None,'apply':None,'status':'확인 필요','reason':'','reference':'','reference_id':'','reference_spec':'','reference_price':None,'comparison':None,'base':base}
         try:
             if base is None: raise ValueError('카테고리 기본 판매가 없음')
-            if not matched: raise ValueError('상품명 매칭 규칙 확인 필요')
             unit,qty=market.spec_amount(o['label']); rule=find_rule(conf['rules'],o['label'],matcher)
             method=rule['method'] if rule else 'proportional'
+            if not matched and method!='fixed': raise ValueError('상품명 매칭 규칙 확인 필요')
             if rule and method!='proportional': check_rule_spec(rule,unit,qty,catalog_rows)
             amount=dec(rule['amount']) if rule else qty
-            target='g' if method=='weight' else (None if method=='ratio' else unit)
-            n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule)
-            price=dec(c['price'])
-            row.update(reference=c['title'],reference_id=c['product'],reference_spec=f'{base_qty:f}{base_unit}',reference_price=c['price'])
-            if method=='weight': equivalent=price/n*amount
-            elif method=='ratio': equivalent=price/amount
-            else: equivalent=price/n*qty
-            row['comparison']=float(equivalent)
+            low,high=option_bounds(base)
             if method=='fixed':
+                # Fixed price is intentional: no normal-product lookup, shipping surcharge or rounding.
                 if amount!=int(amount) or amount<dec(settings['minimum']): raise ValueError('고정 판매가가 정수가 아니거나 최소 판매가보다 낮음')
-                rec=amount
+                rec=int(amount); row['recommended']=rec
+                if not low<=rec<=high: raise ValueError(f'고정 판매가가 옵션가 허용 범위({low:,}~{high:,}원)를 벗어남')
+                row.update(apply=rec,status='정상',reason='고정 판매가 적용 (기준 일반상품 불필요)')
             else:
+                target='g' if method=='weight' else (None if method=='ratio' else unit)
+                n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule)
+                price=dec(c['price'])
+                row.update(reference=c['title'],reference_id=c['product'],reference_spec=f'{base_qty:f}{base_unit}',reference_price=c['price'])
+                if method=='weight': equivalent=price/n*amount
+                elif method=='ratio': equivalent=price/amount
+                else: equivalent=price/n*qty
+                row['comparison']=float(equivalent)
                 rec=(equivalent+dec(settings['pack']))/(1-rate)
                 rec=max(dec(settings['minimum']), (rec/dec(settings['round'])).to_integral_value(rounding=ROUND_CEILING)*dec(settings['round']))
-            rec=int(rec); row['recommended']=rec
-            low,high=option_bounds(base)
-            if rec>high:
-                if dec(high)<=equivalent: raise ValueError('상한선 판매가가 기준 일반상품과 동일하거나 낮음')
-                row.update(apply=high,status='상한선 적용')
-            elif rec<low: raise ValueError('옵션가 하한선 미달')
-            else: row.update(apply=rec,status='정상')
+                rec=int(rec); row['recommended']=rec
+                if rec>high:
+                    if dec(high)<=equivalent: raise ValueError('상한선 판매가가 기준 일반상품과 동일하거나 낮음')
+                    row.update(apply=high,status='상한선 적용')
+                elif rec<low: raise ValueError('옵션가 하한선 미달')
+                else: row.update(apply=rec,status='정상')
         except (ValueError,ArithmeticError,TypeError,KeyError) as e: row['reason']=str(e)
         results.append(row)
     groups=defaultdict(list)

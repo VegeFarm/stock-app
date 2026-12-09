@@ -196,8 +196,113 @@ def render_outputs(a):
         st.error('기존 컬리주문_등록양식.xlsx 파일을 확인하세요.')
 
 
+def _stage_catalog(cfg,rows,source,matcher):
+    preview=market.preview_catalog(cfg,rows,matcher)
+    st.session_state['market_catalog_pending']={'preview':preview,'source':source}
+    st.session_state.pop('market_catalog_delete_confirm',None)
+    st.session_state.pop('market_catalog_policy',None)
+
+
+def _catalog_change_table(events):
+    if events:
+        st.dataframe(pd.DataFrame([{'구분':e['type'],'상품명':e['name'],'변경 전':e['before'],'변경 후':e['after'],'상세':e['detail']} for e in events]),hide_index=True,use_container_width=True)
+    else: st.caption('상품목록 변경사항 없음')
+
+
+def _render_catalog_pending(cfg,matcher):
+    pending=st.session_state.get('market_catalog_pending')
+    if not pending: return
+    preview=pending['preview']
+    if preview['state']!=market.catalog_state(cfg):
+        st.session_state.pop('market_catalog_pending',None)
+        st.warning('저장된 상품목록이 변경되어 미리보기를 취소했습니다. 다시 불러오세요.')
+        return
+    st.markdown('#### 상품목록 변경사항 미리보기')
+    st.caption(pending['source']+' · 아직 저장되지 않았습니다.')
+    missing=preview['omitted']; missing_cats=preview['missing_categories']
+    cols=st.columns(3)
+    for col,label,n in zip(cols,['현재 옵션','불러온 옵션','누락된 기존 옵션'],[len(cfg['options']),len(preview['incoming']),len(missing)]): col.metric(label,n)
+    if missing_cats: st.warning('엑셀에 없는 카테고리: '+', '.join(missing_cats)+' — 해당 카테고리는 삭제할 수 없습니다.')
+    keep=True
+    if missing:
+        st.warning(f'기존 옵션 {len(missing)}개가 불러온 목록에 없습니다. 기본값은 기존 옵션 유지입니다.')
+        with st.expander(f'누락된 기존 옵션 ({len(missing)}개)',expanded=True):
+            st.dataframe(pd.DataFrame([{'카테고리':o['category'],'상품명 / 규격':market.option_text(o['label']),'옵션번호':o['id']} for o in missing]),hide_index=True,use_container_width=True)
+        if not missing_cats:
+            keep=st.radio('누락 옵션 처리',['누락된 기존 상품 유지 (권장)','누락된 기존 상품 삭제'],key='market_catalog_policy')=='누락된 기존 상품 유지 (권장)'
+    events=preview['keep_events'] if keep else preview['replace_events']
+    counts=pd.Series([e['type'] for e in events],dtype=str).value_counts(sort=False)
+    if not keep:
+        st.caption(f'실제 삭제되는 기존 옵션번호: {len(missing)}개 (옵션번호 변경도 포함)')
+    if keep and missing and preview['added']:
+        st.caption('옵션번호가 변경된 상품은 기존 번호와 새 번호가 함께 남을 수 있습니다. 네이버의 실제 옵션번호를 확인하세요.')
+    if len(counts): st.caption(' · '.join(f'{k} {v}건' for k,v in counts.items()))
+    _catalog_change_table(events)
+    st.caption(f"저장 후 전체 옵션: {len(preview['incoming'])+(len(missing) if keep else 0)}개")
+    def commit():
+        try:
+            latest=market.load_config()
+            new=market.replace_catalog(latest,preview['incoming'],pending['source'],matcher,keep_missing=keep,expected_state=preview['state'])
+            # Clear preview only after successful persistence.
+            market.save_config(new)
+            st.session_state.pop('market_catalog_pending',None)
+            st.session_state['market_recent_notice']=new['catalog_updated_at']
+            st.session_state.pop('market_live_stock',None)
+            st.session_state['market_stock_revision']=st.session_state.get('market_stock_revision',0)+1
+            st.session_state['market_catalog_feedback']='상품목록 저장 완료'
+            st.rerun()
+        except Exception as e: st.error(f'저장 실패 — {e}')
+    left,right=st.columns(2)
+    if left.button('취소',key='market_catalog_cancel',use_container_width=True):
+        st.session_state.pop('market_catalog_pending',None); st.rerun()
+    if keep or not missing:
+        if right.button('상품목록 저장',key='market_catalog_commit_keep',use_container_width=True): commit()
+    else:
+        if right.button('상품목록 저장',key='market_catalog_commit_delete',use_container_width=True):
+            if hasattr(st,'dialog'):
+                @st.dialog('누락 상품 삭제 확인')
+                def confirm_delete():
+                    st.warning(f'기존 옵션 {len(missing)}개를 프로그램 상품목록에서 삭제하시겠습니까? 네이버 실제 상품은 변경되지 않습니다.')
+                    c1,c2=st.columns(2)
+                    if c1.button('취소',key='market_catalog_dialog_cancel'): st.rerun()
+                    if c2.button('삭제 및 저장',key='market_catalog_dialog_commit'): commit()
+                confirm_delete()
+            else:
+                st.session_state['market_catalog_delete_confirm']=True
+        if not hasattr(st,'dialog') and st.session_state.get('market_catalog_delete_confirm'):
+            st.warning(f'기존 옵션 {len(missing)}개를 삭제하시겠습니까?')
+            if st.button('삭제 및 저장',key='market_catalog_inline_commit'): commit()
+
+
+def _render_catalog_restore(cfg,matcher):
+    backups=cfg['catalog_backups']
+    with st.expander(f'상품목록 복원 (최근 {len(backups)}/5회)',expanded=False):
+        st.caption('상품목록만 복원합니다. 가격책정·재고·매칭 규칙 및 네이버 상품은 변경하지 않습니다.')
+        if not backups:
+            st.caption('복원 가능한 백업이 없습니다. 다음 상품목록 저장부터 생성됩니다.'); return
+        eligible=[i for i in reversed(range(len(backups))) if backups[i]['categories']==cfg['categories']]
+        if not eligible:
+            st.warning('현재 카테고리 상품번호와 일치하는 백업이 없습니다.'); return
+        if len(eligible)!=len(backups): st.caption('카테고리 상품번호가 다른 백업은 복원 대상에서 제외됩니다.')
+        state=market.catalog_state(cfg)
+        i=st.selectbox('복원할 상품목록',eligible,format_func=lambda i:backups[i]['at'].replace('T',' ')+' · '+str(len(backups[i]['options']))+'개 옵션',key='market_catalog_restore_select_'+state[:16])
+        events=market.catalog_diff(cfg['options'],backups[i]['options'],matcher)
+        _catalog_change_table(events)
+        st.caption(f"전체 옵션 {len(cfg['options'])}개 → {len(backups[i]['options'])}개")
+        if st.checkbox('복원할 목록을 확인했습니다.',key=f'market_catalog_restore_confirm_{state[:16]}_{i}'):
+            if st.button('선택 목록 복원',key=f'market_catalog_restore_commit_{state[:16]}_{i}'):
+                try:
+                    latest=market.load_config()
+                    new=market.restore_catalog(latest,i,matcher,expected_state=state)
+                    st.session_state.pop('market_catalog_pending',None)
+                    _save(new,catalog=True,notice=True)
+                except Exception as e: st.error(str(e))
+
+
 def render_categories(cfg,a):
-    st.caption('상품번호와 옵션정보를 최초 한 번 저장합니다. 상품 구성이 바뀌었을 때만 다시 불러오세요.')
+    st.caption('상품번호와 옵션정보를 최초 한 번 저장합니다. 불러온 목록은 변경사항을 확인한 뒤 저장합니다.')
+    feedback=st.session_state.pop('market_catalog_feedback',None)
+    if feedback: st.success(feedback)
     with st.expander('카테고리 연동 설정',expanded=False):
         with st.form('market_categories_form'):
             vals={c:st.text_input(c,value=cfg['categories'].get(c,'')) for c in market.CATEGORIES}
@@ -214,28 +319,31 @@ def render_categories(cfg,a):
         st.markdown('#### 자동 가져오기')
         st.caption('네이버 API를 이용한 옵션 조회')
         if st.button('네이버 API 옵션정보 불러오기',use_container_width=True):
+            st.session_state.pop('market_catalog_pending',None)
             try:
-                _save(market.replace_catalog(cfg,market.fetch_live_options(cfg),'자동',matcher),catalog=True,notice=True)
+                _stage_catalog(cfg,market.fetch_live_options(cfg),'자동',matcher)
             except Exception as e:
                 st.error(f'옵션 조회 실패 — 기존 저장 목록 유지: {e}')
     with right:
         st.markdown('#### 수동 가져오기')
         st.caption('스마트스토어 상품 수정양식')
-        f=st.file_uploader('엑셀 파일 업로드',type=['xlsx'],key='market_catalog_upload')
+        f=st.file_uploader('엑셀 파일 업로드',type=['xlsx'],key='market_catalog_upload',on_change=lambda:st.session_state.pop('market_catalog_pending',None))
         if st.button('엑셀에서 옵션정보 불러오기',disabled=f is None,use_container_width=True):
+            st.session_state.pop('market_catalog_pending',None)
             try:
                 wb=load_workbook(io.BytesIO(f.getvalue()),read_only=False); ws=wb.active
                 try:
                     header=next((r for r in range(1,min(ws.max_row,15)+1) if '옵션번호' in [c.value for c in ws[r]] and '상품번호' in [c.value for c in ws[r]]),None)
                     if header is None: raise ValueError('상품번호/옵션번호 열을 찾을 수 없습니다.')
                     if not cfg['categories']: raise ValueError('상품번호를 먼저 저장하세요.')
-                    rows,_=market.excel_options(ws,header,cfg)
-                    new=market.replace_catalog(cfg,rows,'수동',matcher)
+                    rows,_=market.excel_options(ws,header,cfg,allow_partial=True)
+                    _stage_catalog(cfg,rows,'수동',matcher)
                 finally: wb.close()
-                _save(new,catalog=True,notice=True)
             except Exception as e:
                 st.error(f'엑셀 불러오기 실패 — 기존 저장 목록 유지: {e}')
+    _render_catalog_pending(cfg,matcher)
     _show_catalog_history(cfg)
+    _render_catalog_restore(cfg,matcher)
     st.markdown('---')
     st.markdown('#### 저장된 상품목록')
     groups=market.catalog_groups(items)
@@ -305,7 +413,7 @@ def render_pricing(cfg,a):
                 else:
                     cfg['pricing']=mp.validate({**conf,'excluded':ids}); _save(cfg)
     st.markdown('#### 상품별 가격책정 규칙 (예외 설정)')
-    st.caption('기본 상품은 별도 설정이 필요 없습니다. 지정 중량·판매가 비율·고정가만 필요할 때 설정하세요. 기준 일반상품과 기준 수량은 항상 자동으로 선정됩니다.')
+    st.caption('기본 상품은 별도 설정이 필요 없습니다. 지정 중량·판매가 비율·고정가만 필요할 때 설정하세요. 기준 일반상품과 기준 수량은 자동으로 선정됩니다. 고정 판매가는 일반상품 없이도 적용됩니다.')
     items,matcher=_catalog(cfg,a)
     catalog_rows=mp.rule_catalog_rows(items,conf['rules'],matcher)
     groups=market.catalog_groups(items)
@@ -366,6 +474,7 @@ def render_pricing(cfg,a):
                 # Do not carry a number from a different pricing method into a new exception.
                 initial=max(1,mp.integer_display(old['amount'])) if method==old['method'] else None
                 amount=st.number_input('예외 설정값 (지정 g / 나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
+                if method=='fixed': st.caption('기준 일반상품이 없어도 입력한 가격을 그대로 적용합니다. 배송비 가산·반올림 없이 최소 판매가 및 옵션가 한도만 검사합니다.')
                 if method==old['method'] and mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
                     st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
             if st.button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error) or amount is None or q is None,key=key+'_save'):
@@ -506,7 +615,7 @@ def render_price_calculation(cfg,a,rows,f,header,source,matcher,price_inputs):
     st.markdown('#### 💰 가격 자동 계산')
     st.caption('수정양식의 일반상품 판매가와 장보기 규격을 비교합니다. 일반상품 판매가는 변경하지 않습니다. 가격 변경 파일은 옵션·재고 편집 파일과 별도로 생성하세요.')
     conf=mp.validate(cfg.get('pricing',{}))
-    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],'auto-min-v3-catalog-spec'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],'auto-min-v4-fixed-independent'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
     cached=st.session_state.get('market_price_result')
     if st.button('자동 가격 계산',use_container_width=True,key='market_price_calculate') or not cached or cached[0]!=token:
         normal,parents=price_inputs
@@ -655,7 +764,14 @@ def render_stock(cfg,a):
                 if plan['structural']:
                     market_sales.push_structure(plan)
                     live=market.fetch_live_options(cfg)
-                    new=market.replace_catalog(market.load_config(),live,'판매상품 관리(자동)',matcher)
+                    latest=market.load_config()
+                    if latest['categories']!=cfg['categories']: raise ValueError('카테고리 연결이 변경되었습니다. 상품목록을 다시 불러오세요.')
+                    p=plan['product']
+                    target=[o for o in live if o['product']==p]
+                    if sorted(o['label'] for o in target)!=sorted(o['label'] for o in plan['desired']):
+                        raise ValueError('네이버 재조회 결과가 요청한 옵션 구성과 다릅니다. 상품목록 관리에서 확인하세요.')
+                    # Explicitly confirmed structural edits replace only the selected category.
+                    new=market._commit_catalog(latest,[o for o in latest['options'] if o['product']!=p]+target,'판매상품 관리(자동)',matcher)
                     _save(new,catalog=True,notice=True)
                 else:
                     absolute={(plan['product'],r['id']):r['stock'] for r in plan['desired']}

@@ -83,6 +83,7 @@ def validate_config(data):
             'catalog_updated_at':str(data.get('catalog_updated_at') or ''),
             'catalog_snapshot': validate_snapshot(data.get('catalog_snapshot', oo)),
             'catalog_history': validate_history(data.get('catalog_history', [])),
+            'catalog_backups': validate_backups(data.get('catalog_backups', [])),
             **({'pricing':data['pricing']} if isinstance(data.get('pricing'),dict) else {})}
 
 
@@ -125,6 +126,70 @@ def validate_history(history):
         events=[{k:str(e.get(k,'')) for k in ('type','name','before','after','detail')} for e in h['events']]
         out.append({'at':str(h.get('at','')),'source':str(h.get('source','')),'initial':bool(h.get('initial',False)),'events':events})
     return out
+
+
+def validate_backups(backups):
+    """Keep five full prior catalog versions; old configurations migrate lazily."""
+    if not isinstance(backups,list): raise ValueError('상품목록 백업 형식 오류')
+    out=[]
+    for b in backups[-5:]:
+        cats=b['categories']; rows=b['options']
+        if not isinstance(cats,dict): raise ValueError('상품목록 백업 카테고리 오류')
+        if any(not str(v).isdigit() or int(v)<=0 for v in cats.values()) or len(set(cats.values()))!=len(cats):
+            raise ValueError('상품목록 백업 상품번호 오류')
+        clean=validate_snapshot(rows)
+        for o,raw in zip(clean,rows):
+            if cats.get(o['category'])!=o['product']: raise ValueError('상품목록 백업 연결 오류')
+            if raw.get('origin'): o['origin']=str(raw['origin'])
+        out.append({'at':str(b.get('at','')), 'categories':dict(cats), 'options':clean})
+    return out
+
+
+def catalog_state(cfg):
+    """Fingerprint for stale previews (pricing changes do not invalidate a preview)."""
+    import hashlib
+    return hashlib.sha256(json.dumps([cfg['categories'],cfg['options'],cfg['catalog_updated_at'],cfg['catalog_backups']],ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+
+
+def preview_catalog(cfg,rows,matcher=None):
+    old=validate_config(cfg)
+    if not old['categories'] or not rows: raise ValueError('불러온 옵션이 없습니다. 기존 목록을 유지합니다.')
+    incoming=validate_config({**old,'options':rows})['options']
+    keys={option_key(o) for o in incoming}
+    old_keys={option_key(o) for o in old['options']}
+    omitted=[o for o in old['options'] if option_key(o) not in keys]
+    missing=set(old['categories'].values())-{o['product'] for o in incoming}
+    # ID is authoritative. Never silently pair an old ID with a new ID when retaining missing rows.
+    kept=incoming+omitted
+    return {'incoming':incoming,'omitted':omitted,'missing_categories':sorted(k for k,v in old['categories'].items() if v in missing),
+            'keep_events':catalog_diff(old['options'],kept,matcher),
+            'replace_events':catalog_diff(old['options'],incoming,matcher),
+            'added':sum(option_key(o) not in old_keys for o in incoming),
+            'state':catalog_state(old)}
+
+
+def _with_catalog_backup(old):
+    if not old['options'] and not old['catalog_updated_at']: return old['catalog_backups']
+    return (old['catalog_backups']+[{'at':old['catalog_updated_at'] or '저장 시각 기록 없음','categories':old['categories'],'options':old['options']}])[-5:]
+
+
+def _commit_catalog(old, rows, source, matcher=None):
+    stamp=datetime.now(ZoneInfo('Asia/Seoul')).isoformat(timespec='microseconds')
+    new=validate_config({**old,'options':rows,'catalog_updated_at':stamp})
+    events=catalog_diff(old['options'],new['options'],matcher)
+    new['catalog_history']=(old['catalog_history']+[{'at':stamp,'source':source,'initial':not bool(old['options']),'events':events}])[-5:]
+    new['catalog_backups']=_with_catalog_backup(old)
+    new['catalog_snapshot']=catalog_snapshot(new['options'])
+    return validate_config(new)
+
+
+def restore_catalog(cfg,index,matcher=None,expected_state=None):
+    old=validate_config(cfg)
+    if expected_state is not None and catalog_state(old)!=expected_state: raise ValueError('상품목록이 변경되었습니다. 다시 선택하세요.')
+    if not 0<=index<len(old['catalog_backups']): raise ValueError('복원할 상품목록이 없습니다.')
+    backup=old['catalog_backups'][index]
+    if backup['categories']!=old['categories']: raise ValueError('카테고리 상품번호가 변경되어 이 목록은 복원할 수 없습니다.')
+    return _commit_catalog(old,backup['options'],'상품목록 복원',matcher)
 
 
 def catalog_diff(old,new,matcher=None):
@@ -170,20 +235,16 @@ def catalog_diff(old,new,matcher=None):
     return events
 
 
-def replace_catalog(cfg, rows, source='수동', matcher=None):
-    """Validate the complete import before comparing and replacing the last saved catalog."""
-    if not cfg['categories'] or not rows:
-        raise ValueError('불러온 옵션이 없습니다. 기존 목록을 유지합니다.')
-    if {str(o['product']) for o in rows} != set(cfg['categories'].values()):
-        raise ValueError('등록된 카테고리의 옵션이 누락되었습니다.')
+def replace_catalog(cfg, rows, source='수동', matcher=None, *, keep_missing=True, expected_state=None):
+    """Default to non-destructive merge; explicit confirmed replacement may remove options."""
     old=validate_config(cfg)
-    stamp=datetime.now(ZoneInfo('Asia/Seoul')).isoformat(timespec='seconds')
-    new=validate_config({**old,'options':rows,'catalog_updated_at':stamp})
-    previous=old['catalog_snapshot']
-    events=catalog_diff(previous,new['options'],matcher) if previous else []
-    new['catalog_history']=(old['catalog_history']+[{'at':stamp,'source':source,'initial':not bool(previous),'events':events}])[-5:]
-    new['catalog_snapshot']=catalog_snapshot(new['options'])
-    return validate_config(new)
+    if expected_state is not None and catalog_state(old)!=expected_state:
+        raise ValueError('저장된 상품목록이 변경되었습니다. 다시 불러와 주세요.')
+    preview=preview_catalog(old,rows,matcher)
+    if not keep_missing and preview['missing_categories']:
+        raise ValueError('일부 카테고리가 누락되어 전체 교체할 수 없습니다. 기존 목록 유지로 저장하세요.')
+    final=preview['incoming']+(preview['omitted'] if keep_missing else [])
+    return _commit_catalog(old,final,source,matcher)
 
 
 def catalog_items(cfg, matcher):
@@ -228,7 +289,7 @@ def lines(v):
     return str(v if v is not None else '').replace('\r\n','\n').split('\n')
 
 
-def excel_options(ws, header_row, cfg):
+def excel_options(ws, header_row, cfg, *, allow_partial=False):
     """Read actual SmartStore multiline option columns. Fail closed on malformed data."""
     cols={str(c.value).strip():c.column for c in ws[header_row] if c.value is not None}
     needed=['상품번호','옵션명','옵션번호','옵션값','옵션 재고수량','옵션 사용여부']
@@ -250,7 +311,7 @@ def excel_options(ws, header_row, cfg):
         for j,(i,label,q,on) in enumerate(zip(ids,labels,stocks,enabled)):
             if not re.fullmatch(r'\d+',q.strip()) or on.strip() not in ('Y','N'): raise ValueError(f'옵션 재고/사용여부 오류: {p}')
             rows.append({'product':p,'id':i,'label':label,'category':cats[p],'enabled':on.strip()=='Y','stock':int(q),'row':r,'index':j,'stock_col':cols['옵션 재고수량']})
-    if seen != set(cats): raise ValueError('등록된 장보기 상품이 엑셀에 모두 포함되어야 합니다: '+', '.join(sorted(set(cats)-seen)))
+    if not allow_partial and seen != set(cats): raise ValueError('등록된 장보기 상품이 엑셀에 모두 포함되어야 합니다: '+', '.join(sorted(set(cats)-seen)))
     return rows,excluded
 
 
