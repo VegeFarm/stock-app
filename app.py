@@ -227,10 +227,10 @@ def parse_pack_size_g(val: str) -> float:
 def parse_box_size_kg(val: str) -> float:
     """(BOX) 값: 2 / 2kg / 2000g 허용 -> kg로 반환"""
     v = (val or "").strip().lower().replace(" ", "")
-    if v.endswith("g"):
-        return float(v[:-1]) / 1000.0
     if v.endswith("kg"):
         return float(v[:-2])
+    if v.endswith("g"):
+        return float(v[:-1]) / 1000.0
     return float(v)
 
 
@@ -3666,9 +3666,18 @@ def render_product_totals_page():
         st.subheader("⚙️ 제품별 합계 표현 규칙")
 
         with st.expander("🧩 PACK/BOX/EA 규칙", expanded=False):
-            up = st.file_uploader("rules.txt 업로드(선택)", type=["txt"], key="rules_uploader")
-            if up is not None:
-                st.session_state["rules_text"] = up.getvalue().decode("utf-8", errors="ignore")
+            # 콜백은 위젯이 다시 생성되기 전에 실행됩니다.
+            # 업로드 파일을 매번 적용하면 이후 수정한 규칙을 덮어쓰므로
+            # 파일이 변경된 시점에만 규칙을 반영합니다.
+            def _apply_uploaded_rules():
+                uploaded = st.session_state.get("rules_uploader")
+                if uploaded is not None:
+                    st.session_state["rules_text"] = uploaded.getvalue().decode("utf-8", errors="ignore")
+
+            st.file_uploader(
+                "rules.txt 업로드(선택)", type=["txt"], key="rules_uploader",
+                on_change=_apply_uploaded_rules,
+            )
 
             st.text_area("규칙", key="rules_text", height=260)
 
@@ -3676,17 +3685,35 @@ def render_product_totals_page():
             allow_decimal_pack = colA.checkbox("팩 소수 허용", value=False, key="allow_decimal_pack")
             allow_decimal_box = colB.checkbox("박스 소수 허용", value=True, key="allow_decimal_box")
 
+            def _apply_product_total_rule():
+                # 폼 제출 콜백에서 이번에 입력한 값을 직접 읽습니다.
+                # text_area가 생성되기 전이므로 같은 키를 안전하게 수정할 수 있습니다.
+                state = st.session_state
+                r_type = state.get("product_total_rule_type", "팩")
+                r_name = state.get("product_total_rule_name", "").strip()
+                r_val = state.get("product_total_rule_value", "").strip()
+                if not r_name or not r_val:
+                    state["product_total_rule_notice"] = (False, "상품명과 값을 입력해 주세요.")
+                    return
+                state["rules_text"] = upsert_rule(
+                    state["rules_text"], r_type, r_name, r_val
+                )
+                state["product_total_rule_notice"] = (True, "규칙 반영 완료!")
+
             with st.form("add_rule_form", clear_on_submit=False):
                 st.markdown("**규칙 추가/업데이트**")
-                r_type = st.selectbox("TYPE", ["팩", "개", "박스"])
-                r_name = st.text_input("상품명(원본 제품명과 동일)", value="")
-                r_val = st.text_input("값(PACK=1팩 g, BOX=1박스 kg, EA=1개 g)", value="")
-                submitted = st.form_submit_button("추가/업데이트")
-                if submitted:
-                    st.session_state["rules_text"] = upsert_rule(
-                        st.session_state["rules_text"], r_type, r_name, r_val
-                    )
-                    st.success("규칙 반영 완료!")
+                st.selectbox("TYPE", ["팩", "개", "박스"], key="product_total_rule_type")
+                st.text_input("상품명(원본 제품명과 동일)", value="", key="product_total_rule_name")
+                st.text_input("값(PACK=1팩 g, BOX=1박스 kg, EA=1개 g)", value="", key="product_total_rule_value")
+                st.form_submit_button("추가/업데이트", on_click=_apply_product_total_rule)
+
+            notice = st.session_state.pop("product_total_rule_notice", None)
+            if notice is not None:
+                ok, message = notice
+                if ok:
+                    st.success(message)
+                else:
+                    st.warning(message)
 
             col1, col2 = st.columns(2)
             if col1.button("rules.txt로 저장(로컬용)", key="save_rules_txt"):
