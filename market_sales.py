@@ -119,3 +119,73 @@ def editor_edits(original, state):
         delta=edited.get(i,edited.get(str(i),{}))
         out.append({**row,**{k:v for k,v in delta.items() if k in ('옵션명','변경 재고')},'삭제':i in deleted})
     return out
+
+
+def option_identity(row):
+    return str(row['product']),str(row['id'])
+
+
+def export_price_stock(ws,header,rows,results,prices,stocks):
+    """One seller-center modification sheet, only changed market parent rows.
+
+    Prices are full selling prices, stocks are absolute. No structural edits.
+    Check every parent before mutating the sheet. Original IDs/labels/usage,
+    other columns, base price and multiline positions remain untouched.
+    """
+    import market_pricing as mp
+    cols={str(c.value).strip():c.column for c in ws[header] if c.value is not None}
+    required={'상품번호','판매가','옵션가','옵션 재고수량','옵션번호','옵션값'}
+    if not required.issubset(cols): raise ValueError('가격·재고 수정양식에 필요한 열이 없습니다.')
+    source={option_identity(r):r for r in rows}
+    calc={option_identity(r):r for r in results}
+    if len(source)!=len(rows) or len(calc)!=len(results) or set(source)!=set(calc):
+        raise ValueError('원본 옵션과 가격 계산 결과가 일치하지 않습니다.')
+    if (set(prices)|set(stocks))-set(source): raise ValueError('원본에 없는 옵션입니다.')
+    groups=defaultdict(list)
+    for r in rows: groups[r['row']].append(r)
+    writes={}
+    for n,group in groups.items():
+        group=sorted(group,key=lambda r:r['index'])
+        base=integer(ws.cell(n,cols['판매가']).value,'기본 판매가',1)
+        if str(ws.cell(n,cols['상품번호']).value).strip()!=str(group[0]['product']):
+            raise ValueError('상품번호가 원본과 다릅니다.')
+        ids=market.lines(ws.cell(n,cols['옵션번호']).value)
+        labels=market.lines(ws.cell(n,cols['옵션값']).value)
+        old_prices=market.lines(ws.cell(n,cols['옵션가']).value)
+        old_stocks=market.lines(ws.cell(n,cols['옵션 재고수량']).value)
+        if not len(group)==len(ids)==len(labels)==len(old_prices)==len(old_stocks):
+            raise ValueError('옵션 행 길이 불일치')
+        extras=old_prices.copy(); quantities=old_stocks.copy()
+        for i,r in enumerate(group):
+            key=option_identity(r); result=calc[key]
+            if (i!=r['index'] or ids[i]!=str(r['id']) or labels[i]!=r['label']
+                or integer(old_prices[i],'원본 옵션가',-99999999)!=r['price']
+                or integer(old_stocks[i],'원본 재고')!=r['stock']):
+                raise ValueError('원본 옵션 정보가 변경되었습니다. 다시 불러오세요.')
+            if result.get('base')!=base or result.get('label')!=r['label']:
+                raise ValueError('가격 계산 기준이 변경되었습니다. 다시 계산하세요.')
+            status=result['status']
+            if status=='판매 제한':
+                if r['stock']!=0: quantities[i]='0'
+                continue
+            if status=='설정 확인 필요': continue
+            target=prices.get(key)
+            if target is not None:
+                new=integer(target,'적용 판매가')
+                low,high=mp.option_bounds(base)
+                if not low<=new<=high:
+                    raise ValueError(f"{r['label']}: 옵션가 허용 범위 {low:,}~{high:,}원 초과 또는 미달")
+                if new-base!=r['price']: extras[i]=str(new-base)
+            new_stock=integer(stocks.get(key,r['stock']),'변경 재고')
+            if new_stock!=r['stock']: quantities[i]=str(new_stock)
+        price_changed=extras!=old_prices; stock_changed=quantities!=old_stocks
+        if price_changed and not any(integer(v,'옵션가',-99999999)==0 for v in extras):
+            raise ValueError(group[0]['category']+': 옵션가 0원인 상품이 최소 1개 필요합니다. 개별 가격 수정에서 기본 판매가와 같은 상품을 지정하세요.')
+        if price_changed or stock_changed: writes[n]=(extras if price_changed else None,quantities if stock_changed else None)
+    if not writes: raise ValueError('가격 또는 재고 변경 대상이 없습니다.')
+    for n,(extras,quantities) in writes.items():
+        if extras is not None: ws.cell(n,cols['옵션가']).value='\n'.join(extras)
+        if quantities is not None: ws.cell(n,cols['옵션 재고수량']).value='\n'.join(quantities)
+    for n in range(ws.max_row,header,-1):
+        if n not in writes: ws.delete_rows(n)
+    return len(writes)

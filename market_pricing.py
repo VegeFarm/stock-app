@@ -299,7 +299,7 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
     for o in rows:
         p=str(o['product']); base=parents.get(p); cur=base+o['price'] if base is not None else None
         display,matched,_=market.market_match(o['label'],matcher)
-        row={'product':p,'id':str(o['id']),'category':o['category'],'name':display if matched else raw_name(o['label']), 'label':o['label'],'current':cur,'recommended':None,'apply':None,'status':'확인 필요','reason':'','reference':'','reference_id':'','reference_spec':'','reference_price':None,'comparison':None,'base':base}
+        row={'product':p,'id':str(o['id']),'category':o['category'],'name':display if matched else raw_name(o['label']), 'label':o['label'],'current':cur,'recommended':None,'apply':None,'status':'설정 확인 필요','reason':'','reference':'','reference_id':'','reference_spec':'','reference_price':None,'comparison':None,'base':base}
         try:
             if base is None: raise ValueError('카테고리 기본 판매가 없음')
             unit,qty=market.spec_amount(o['label']); rule=find_rule(conf['rules'],o['label'],matcher)
@@ -331,8 +331,9 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
                 rec=max(dec(settings['minimum']), (rec/dec(settings['round'])).to_integral_value(rounding=ROUND_CEILING)*dec(settings['round']))
                 rec=int(rec); row['recommended']=rec
                 if rec>high:
-                    if dec(high)<=equivalent: raise ValueError('상한선 판매가가 기준 일반상품과 동일하거나 낮음')
-                    row.update(apply=high,status='상한선 적용')
+                    if dec(high)<equivalent:
+                        row.update(status='판매 제한',reason='상한선 판매가가 기준 일반상품보다 낮음')
+                    else: row.update(apply=high,status='상한선 적용')
                 elif rec<low: raise ValueError('옵션가 하한선 미달')
                 else: row.update(apply=rec,status='정상')
         except (ValueError,ArithmeticError,TypeError,KeyError) as e: row['reason']=str(e)
@@ -340,8 +341,19 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
     groups=defaultdict(list)
     for row in results: groups[norm(row['name'])].append(row)
     for group in groups.values():
-        if len(group)>1 and (any(r['apply'] is None for r in group) or len({r['apply'] for r in group})>1):
-            for r in group: r.update(apply=None,status='확인 필요',reason='중복 카테고리 가격 또는 규격 확인 필요: '+r['reason'])
+        if len(group)<2: continue
+        try: same_spec=len({market.spec_amount(r['label']) for r in group})==1
+        except ValueError: same_spec=False
+        # A confirmed restriction applies to every copy of the same sale spec.
+        # Do not disguise a known restriction as a generic calculation error.
+        if same_spec and any(r['status']=='판매 제한' for r in group):
+            for r in group:
+                reason=r['reason'] if r['status']=='판매 제한' else '동일 상품의 중복 카테고리 판매 제한'
+                r.update(apply=None,status='판매 제한',reason=reason)
+        elif not same_spec or any(r['apply'] is None for r in group) or len({r['apply'] for r in group})>1 or len({r['recommended'] for r in group})>1:
+            for r in group:
+                if r['status']=='판매 제한': continue
+                r.update(apply=None,status='설정 확인 필요',reason='중복 카테고리 가격 또는 규격 확인 필요'+(': '+r['reason'] if r['reason'] else ''))
     return results
 
 def export_prices(ws,header,rows,results,prices):
