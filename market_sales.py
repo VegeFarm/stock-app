@@ -113,11 +113,11 @@ def editor_edits(original, state):
     deleted={int(i) for i in state.get('deleted_rows',[])}
     edited=state.get('edited_rows',{})
     if not deleted.issubset(range(len(original))): raise ValueError('선택 행이 변경되었습니다. 다시 불러오세요.')
-    if state.get('added_rows'): raise ValueError('신규 옵션은 아래 상품 추가 표에서 입력하세요. 위 표에서 추가한 행은 삭제해 주세요.')
+    if state.get('added_rows'): raise ValueError('신규 옵션은 천원의 장보기 → 상품목록 관리 → 상품 추가에서 입력하세요. 이 표에 추가한 행은 삭제해 주세요.')
     out=[]
     for i,row in enumerate(original):
         delta=edited.get(i,edited.get(str(i),{}))
-        out.append({**row,**{k:v for k,v in delta.items() if k in ('옵션명','변경 재고')},'삭제':i in deleted})
+        out.append({**row,**{k:v for k,v in delta.items() if k in ('옵션명','변경 재고')},'삭제':i in deleted or bool(delta.get('삭제',row.get('삭제',False)))})
     return out
 
 
@@ -189,3 +189,70 @@ def export_price_stock(ws,header,rows,results,prices,stocks):
     for n in range(ws.max_row,header,-1):
         if n not in writes: ws.delete_rows(n)
     return len(writes)
+
+
+
+def load_bulk_products():
+    """Read the same persistent products list as stock.render_bulk_stock_page.
+
+    No writes, no hard-coded defaults, no repo-root legacy config fallback.
+    A broken existing config fails closed rather than enabling restocks.
+    """
+    import os, json
+    from pathlib import Path
+    from config import APP_DATA_DIR
+    root=Path(os.environ.get('STOCKAPP_DATA_DIR') or str(Path(APP_DATA_DIR)/'stock_bulk'))
+    errors=[]
+    for path in (root/'stock_config.json',root/'stock_config.bak.json'):
+        try:
+            cfg=json.loads(path.read_text(encoding='utf-8'))
+            if not isinstance(cfg,dict) or not isinstance(cfg.get('products',[]),list):
+                raise ValueError('상품목록 형식 오류')
+            products=cfg.get('products',[])
+            if any(not isinstance(p,dict) or not str(p.get('name') or '').strip() for p in products):
+                raise ValueError('상품목록 항목 오류')
+            return products
+        except FileNotFoundError: continue
+        except (OSError,ValueError,TypeError) as e: errors.append(str(e))
+    if errors: raise ValueError('재고일괄변경 상품목록 읽기 실패 — 자동 재고 100 설정을 건너뜁니다.')
+    return []  # same as bulk stock's unconfigured default
+
+
+def bulk_managed(option,reference,products,matcher):
+    """Conservative exclusion by the bulk product's literal pattern or mapped identity."""
+    import market_pricing as mp
+    texts=[market.option_text(option['label']),reference.get('title','')]
+    identities={mp.norm(d) for t in texts for d,ok,_ in [market.market_match(t,matcher)] if ok}
+    for p in products:
+        name=str(p.get('name') or '').strip()
+        kw=str(p.get('keyword') or name).strip()
+        if kw and any(kw in t for t in texts): return True
+        if name and mp.norm(name) in identities: return True
+        # Alias labels (e.g. bulk 미니양배추 and general 방울양배추) resolve via existing mapping.
+        for t in (name,kw):
+            if not t: continue
+            d,ok,_=market.market_match(t,matcher)
+            if ok and mp.norm(d) in identities: return True
+    return False
+
+
+def automatic_stocks(rows,results,normal,bulk_products,matcher):
+    """Default stock changes only for this manual workbook; no API writes.
+
+    Threshold uses the exact pricing reference ID (or a fixed-price stock-only reference).
+    Missing/invalid reference stock, unresolved settings, bulk-managed and disabled options
+    keep the original stock. Restriction always wins, including bulk-managed items.
+    """
+    by_key={option_identity(r):r for r in results}
+    refs={str(r['product']):r for r in normal}
+    out={}
+    for row in rows:
+        key=option_identity(row); calc=by_key[key]
+        status=calc['status']; stock=row['stock']
+        if status=='판매 제한': stock=0
+        elif status in ('정상','상한선 적용') and row.get('enabled',True) and bulk_products is not None:
+            ref=refs.get(str(calc.get('reference_id') or calc.get('stock_reference_id') or ''))
+            if ref is not None and ref.get('stock') is not None and ref['stock']>=30 and not bulk_managed(row,ref,bulk_products,matcher):
+                stock=100
+        out[key]=stock
+    return out

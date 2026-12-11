@@ -390,6 +390,7 @@ def render_categories(cfg,a):
                 df=pd.DataFrame(table)
                 st.dataframe(df,hide_index=True,use_container_width=True,height=min(850,38+35*len(rows)))
             else: st.caption('저장된 옵션 없음')
+    _render_catalog_add(cfg,matcher)
     with st.expander(f'중복 등록 상품 ({len(duplicates)}종)',expanded=False):
         if duplicates:
             rows=[]
@@ -401,6 +402,78 @@ def render_categories(cfg,a):
     if any(not r['matched'] for r in items):
         st.caption('미매칭 상품은 기존 상품명 매칭 규칙을 확인하세요.')
     st.caption('저장된 상품목록을 사용합니다. 표시된 목록은 실시간 재고가 아닙니다.')
+
+
+
+def _render_catalog_add(cfg,matcher):
+    """New options belong here. Do not invent option IDs or save unconfirmed options."""
+    import hashlib
+    with st.expander('➕ 상품 추가',expanded=False):
+        available=[c for c in market.CATEGORIES if c in cfg['categories']]
+        if not available:
+            st.caption('카테고리 상품번호를 먼저 저장하세요.'); return
+        mode=st.radio('상품 추가 방식',['수동','자동'],horizontal=True,key='market_catalog_add_mode')
+        cat=st.selectbox('추가할 카테고리',available,key='market_catalog_add_cat')
+        if mode=='수동':
+            f=st.file_uploader('최신 전체 상품 수정양식',type=['xlsx'],key='market_catalog_add_file')
+            if f is None:
+                st.caption('신규 옵션을 추가할 최신 수정양식을 업로드하세요.'); return
+            data=f.getvalue(); source=hashlib.sha256(data).hexdigest()[:20]
+            rows,header,_=_read_manual_upload(data,cfg)
+        else:
+            if st.button('네이버 최신 옵션 불러오기',key='market_catalog_add_fetch'):
+                st.session_state.pop('market_catalog_add_live',None)
+                st.session_state['market_catalog_add_live']=(dict(cfg['categories']),market.fetch_live_options(cfg))
+            cached=st.session_state.get('market_catalog_add_live')
+            if not cached or cached[0]!=cfg['categories']:
+                st.caption('네이버 최신 옵션을 먼저 불러오세요.'); return
+            rows=cached[1]
+            if any('price' not in r for r in rows):
+                st.info('옵션 추가는 구조 변경을 지원하는 중계서버가 필요합니다.'); return
+            source=hashlib.sha256(json.dumps(rows,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:20]
+        selected=[r for r in rows if r['category']==cat]
+        if not selected: st.warning('선택 카테고리의 기존 옵션이 없습니다.'); return
+        st.caption('신규 옵션 재고는 0입니다. 추가금액은 카테고리 기본 판매가 기준입니다.')
+        additions=st.data_editor(pd.DataFrame({'신규 옵션명':pd.Series(dtype='str'),'추가금액':pd.Series(dtype='int64')}),num_rows='dynamic',hide_index=True,use_container_width=True,key='market_catalog_add_editor_'+mode+'_'+cat+'_'+source,column_config={'추가금액':st.column_config.NumberColumn(step=1,default=0)}).to_dict('records')
+        if not any(str(e.get('신규 옵션명') or '').strip() for e in additions): return
+        try:
+            edits=[{'옵션명':r['label'],'변경 재고':r['stock']} for r in selected]
+            plan=market_sales.plan(selected,edits,additions,matcher)
+        except ValueError as e: st.warning(str(e)); return
+        if not plan['structural']: return
+        st.dataframe(pd.DataFrame(plan['changes']),hide_index=True,use_container_width=True)
+        fingerprint=hashlib.sha256(json.dumps([source,plan],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+        if mode=='수동':
+            st.caption('옵션 구성 수정양식은 검증용 초안입니다. 실제 네이버 반영 후 상품목록을 다시 불러와 저장하세요.')
+            if st.checkbox('옵션 구성 변경 및 업로드 검증 필요 확인',key='market_catalog_add_confirm_'+fingerprint):
+                wb=load_workbook(io.BytesIO(data))
+                try:
+                    market_sales.export_excel(wb.active,header,rows,plan)
+                    out=io.BytesIO(); wb.save(out)
+                    st.download_button('옵션 구성 수정양식 (검증용 초안)',out.getvalue(),'천원의장보기_옵션추가_검증용초안.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_catalog_add_dl_'+fingerprint)
+                finally: wb.close()
+        else:
+            st.caption('전체 상품 수정 API: 선택 카테고리의 모든 옵션 재고를 먼저 0으로 적용한 후 다시 조회해야 합니다.')
+            if any(r['stock'] for r in plan['expected']):
+                st.warning('선택 카테고리에 판매 중인 재고가 있습니다.'); return
+            checked=st.checkbox('실제 재고 및 옵션 구성 변경을 확인했습니다.',key='market_catalog_add_auto_confirm_'+fingerprint)
+            if st.button('신규 옵션 적용',disabled=not checked,key='market_catalog_add_apply_'+fingerprint):
+                try:
+                    latest=market.load_config()
+                    if latest['categories']!=cfg['categories']: raise ValueError('카테고리 연결이 변경되었습니다. 다시 조회하세요.')
+                    market_sales.push_structure(plan)
+                    live=market.fetch_live_options(latest)
+                    target=[r for r in live if r['product']==plan['product']]
+                    if sorted(r['label'] for r in target)!=sorted(r['label'] for r in plan['desired']): raise ValueError('네이버 재조회 결과가 요청과 다릅니다.')
+                    new=market._commit_catalog(latest,[r for r in latest['options'] if r['product']!=plan['product']]+target,'상품목록 관리(자동 추가)',matcher)
+                    st.session_state.pop('market_catalog_add_live',None)
+                    st.session_state.pop('market_stock_file_bytes',None)
+                    st.session_state.pop('market_price_result',None)
+                    st.session_state['market_manual_reset_upload']=True
+                    _save(new,catalog=True,notice=True)
+                except Exception as e:
+                    st.session_state.pop('market_catalog_add_live',None)
+                    st.error(f'적용 또는 재조회 실패: {e}. 네이버 실제 반영 여부를 확인하고 다시 조회하세요.')
 
 
 def render_pricing(cfg,a):
@@ -646,7 +719,7 @@ def _price_calculation(cfg,a,rows,source,matcher,price_inputs):
     conf=mp.validate(cfg.get('pricing',{}))
     rule_text=a['load_rules_text']()
     expression,sale,conversion_errors=a['read_total_unit_rules'](rule_text)
-    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'price-stock-v1'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'price-stock-v2'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
     cached=st.session_state.get('market_price_result')
     recalc=st.button('가격 재계산',use_container_width=True,key='market_price_calculate')
     if recalc:
@@ -757,7 +830,7 @@ def _sync_sales_catalog(cfg,rows,matcher,source):
     return False
 
 
-def _sales_frame(selected,matcher,prices=None,results=None):
+def _sales_frame(selected,matcher,prices=None,results=None,stocks=None):
     mapped=market.catalog_items({'options':selected},matcher)
     records=[]
     for r in mapped:
@@ -765,14 +838,14 @@ def _sales_frame(selected,matcher,prices=None,results=None):
         target=(prices or {}).get(key)
         status=calc.get('status','')
         extra=target-calc['base'] if target is not None and status not in ('설정 확인 필요','판매 제한') else r['price']
-        records.append({'상품명':r['display'] if r['matched'] else r['name'],'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':0 if status=='판매 제한' else r['stock'],**({'상태':'설정 확인 필요' if status=='설정 확인 필요' else ('판매 제한' if status=='판매 제한' else '')} if results is not None else {})})
+        records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':0 if status=='판매 제한' else (stocks or {}).get(key,r['stock']),**({'상태':'설정 확인 필요' if status=='설정 확인 필요' else ('판매 제한' if status=='판매 제한' else '')} if results is not None else {})})
     return pd.DataFrame(records)
 
 
 def _sales_style(df,selected,colors):
     def style_row(r):
         color=colors.get(market_sales.option_identity(selected[r.name]),'')
-        return ['color: '+color if c=='추가금액' and color else '' for c in df.columns]
+        return ['color: #DC2626; font-weight: bold' if c=='변경 재고' and r.get('상태')=='판매 제한' else ('color: '+color if c=='추가금액' and color else '') for c in df.columns]
     return df.style.apply(style_row,axis=1)
 
 
@@ -797,44 +870,60 @@ def render_manual_stock(cfg,a):
     if not _sync_sales_catalog(cfg,rows,matcher,source): return
     results,prices,colors,token=_price_calculation(cfg,a,rows,source,matcher,price_inputs)
     by_key={market_sales.option_identity(r):r for r in results}
+    normal,_=price_inputs
+    try: bulk_products=market_sales.load_bulk_products()
+    except ValueError as e:
+        bulk_products=None; st.warning(str(e))
+    if normal and all(r.get('stock') is None for r in normal):
+        st.warning('일반상품 재고수량을 확인할 수 없어 자동 재고 100 설정을 건너뜁니다.')
+    defaults=market_sales.automatic_stocks(rows,results,normal,bulk_products,matcher)
     available=[c for c in market.CATEGORIES if any(r['category']==c for r in rows)]
-    cat=st.selectbox('카테고리 선택 (상품 추가 대상)',available,key='market_sales_category_수동')
-    st.caption('세 카테고리의 옵션과 재고를 함께 확인하세요. 추가금액 색상은 추천가의 인상·인하 색상과 같습니다. 판매 제한 상품은 재고 0, 설정 확인 필요 상품은 기존 가격·재고를 유지합니다.')
-    st.caption('옵션명 변경·삭제 전 기존 재고를 0으로 적용하고 다시 불러오세요. 신규 옵션은 상품 추가 표에서 입력하세요.')
-    all_edits={}; by_cat={}; ignored_stock_edits=False
-    # Key includes restrictions because their default stock changes. Price-only
-    # recalculation does not need to discard unrelated stock edits.
-    stock_token=hashlib.sha256(repr([(market_sales.option_identity(r),r['status']) for r in results]).encode()).hexdigest()[:12]
+    if not available: st.warning('등록된 옵션이 없습니다.'); return
+    cat=st.selectbox('카테고리 선택 (직접 수정 대상)',available,key='market_sales_category_수동')
+    st.caption('재고일괄변경 미등록 품목은 기준 일반상품 재고 30 이상이면 100으로 설정합니다. 판매 제한은 빨간색 0, 설정 확인 필요는 기존 가격·재고 유지입니다.')
+    st.caption('추가금액 색상은 추천가와 같습니다. 상품 추가는 상품목록 관리에서 진행하세요.')
+    # Streamlit only supports Styler on non-editable cells; keep the visible
+    # result table styled and expose separate category editors.
+    stock_token=hashlib.sha256(repr([(market_sales.option_identity(r),r['status'],defaults[market_sales.option_identity(r)]) for r in results]).encode()).hexdigest()[:12]
+    by_cat={c:[r for r in rows if r['category']==c] for c in available}
+    all_edits={}; ignored_stock_edits=False
     for c,col in zip(market.CATEGORIES,st.columns(3)):
         with col:
-            selected=[r for r in rows if r['category']==c]
+            selected=by_cat.get(c,[])
             st.markdown(f'**{c}** ({len(selected)}개)')
             if not selected: st.caption('등록된 옵션 없음'); continue
-            by_cat[c]=selected
-            df=_sales_frame(selected,matcher,prices,by_key)
-            editor_key='market_sales_manual_'+source+'_'+stock_token+'_'+c
-            st.data_editor(_sales_style(df,selected,colors),hide_index=True,disabled=['상품명','추가금액','현재 재고','상태'],num_rows='dynamic',key=editor_key,use_container_width=True,height=min(850,38+35*len(df)),column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True),'추가금액':st.column_config.NumberColumn(format='%,d')})
+            df=_sales_frame(selected,matcher,prices,by_key,defaults)
+            table_slot=st.container()
+            editor_key='market_sales_manual_edit_'+source+'_'+stock_token+'_'+c
+            with st.expander('직접 수정',expanded=(c==cat)):
+                st.caption('옵션명 변경·삭제 전 재고 0 적용 및 재조회가 필요합니다. 신규 옵션은 상품목록 관리에서 추가하세요.')
+                st.data_editor(df[['옵션명','변경 재고']].assign(삭제=False),hide_index=True,num_rows='fixed',key=editor_key,use_container_width=True,column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True)})
             edits=market_sales.editor_edits(df.to_dict('records'),st.session_state.get(editor_key,{}))
-            for r,e in zip(selected,edits):
+            for i,(r,e) in enumerate(zip(selected,edits)):
                 status=by_key[market_sales.option_identity(r)]['status']
                 if status in ('판매 제한','설정 확인 필요'):
                     expected=0 if status=='판매 제한' else r['stock']
                     ignored_stock_edits |= e['변경 재고']!=expected
                     e['변경 재고']=expected
+                df.at[i,'변경 재고']=e['변경 재고']
             all_edits[c]=edits
-    if ignored_stock_edits: st.warning('판매 제한·설정 확인 필요 상품의 수동 재고 입력은 반영하지 않습니다. 다운로드에서는 각각 0 / 기존 재고로 고정합니다.')
-    additions=[]
-    with st.expander('➕ 상품 추가 — '+cat,expanded=False):
-        st.caption('신규 옵션 재고는 0입니다. 옵션 구성 수정은 기존과 같이 검증용 초안으로만 다운로드합니다.')
-        additions=st.data_editor(pd.DataFrame({'신규 옵션명':pd.Series(dtype='str'),'추가금액':pd.Series(dtype='int64')}),num_rows='dynamic',hide_index=True,use_container_width=True,key='market_sales_add_manual_'+source+'_'+cat,column_config={'추가금액':st.column_config.NumberColumn(step=1,default=0)}).to_dict('records')
+            with table_slot:
+                st.dataframe(_sales_style(df,selected,colors),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d'),'변경 재고':st.column_config.NumberColumn(format='%,d')})
+    if ignored_stock_edits: st.warning('판매 제한·설정 확인 필요 상품의 수동 재고 입력은 반영하지 않습니다.')
     structural=[]; stocks={}
     for c,selected in by_cat.items():
         edits=all_edits[c]
-        has_structure=any(e.get('삭제') or e['옵션명']!=r['label'] for r,e in zip(selected,edits)) or (c==cat and any(str(e.get('신규 옵션명') or '').strip() for e in additions))
+        has_structure=any(e.get('삭제') or e['옵션명']!=r['label'] for r,e in zip(selected,edits))
         if has_structure:
-            # Structural draft must never be mixed with the automatic price/stock file.
-            raw_edits=[{**e,'변경 재고':r['stock'] if by_key[market_sales.option_identity(r)]['status']=='판매 제한' else e['변경 재고']} for r,e in zip(selected,edits)]
-            structural.append(market_sales.plan(selected,raw_edits,additions if c==cat else [],matcher))
+            # Structural files use original stock; ignore automated defaults,
+            # while rejecting a simultaneous explicit stock edit.
+            raw_edits=[]
+            for r,e in zip(selected,edits):
+                k=market_sales.option_identity(r)
+                if e['변경 재고']!=defaults[k] and e['변경 재고']!=r['stock']:
+                    raise ValueError('옵션 구성 변경과 직접 재고 수정은 별도로 진행하세요.')
+                raw_edits.append({**e,'변경 재고':r['stock']})
+            structural.append(market_sales.plan(selected,raw_edits,[],matcher))
         else:
             for r,e in zip(selected,edits): stocks[market_sales.option_identity(r)]=market_sales.integer(e['변경 재고'],'변경 재고')
     if structural:
@@ -917,21 +1006,14 @@ def render_stock(cfg,a):
             if c!=cat:
                 st.dataframe(frame,hide_index=True,use_container_width=True,height=min(850,38+35*len(frame)))
                 continue
-            df=frame
-            st.data_editor(df,hide_index=True,disabled=[k for k in df.columns if k not in (('변경 재고',) if stock_only else ('옵션명','변경 재고'))],num_rows='fixed' if stock_only else 'dynamic',column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True)},key=editor_key,use_container_width=True,height=min(850,38+35*len(df)))
+            df=frame if stock_only else frame.assign(삭제=False)
+            st.data_editor(df,hide_index=True,disabled=[k for k in df.columns if k not in (('변경 재고',) if stock_only else ('옵션명','변경 재고','삭제'))],num_rows='fixed',column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True)},key=editor_key,use_container_width=True,height=min(850,38+35*len(df)))
     # Streamlit's original positional deltas preserve the option-ID binding after deleting rows.
     state=st.session_state.get(editor_key,{})
     try: edits=market_sales.editor_edits(df.to_dict('records'),state)
     except ValueError as e: st.warning(str(e)); return
-    additions=pd.DataFrame(columns=['신규 옵션명','추가금액'])
-    if not stock_only:
-        with st.expander('➕ 상품 추가',expanded=False):
-            st.caption('표 아래 + 버튼으로 추가하세요. 신규 옵션 재고는 0입니다. 추가금액은 상품 기본 판매가에 더해지는 금액입니다.')
-            additions=st.data_editor(pd.DataFrame({'신규 옵션명':pd.Series(dtype='str'),'추가금액':pd.Series(dtype='int64')}),
-                num_rows='dynamic',hide_index=True,use_container_width=True,key='market_sales_add_'+key,
-                column_config={'추가금액':st.column_config.NumberColumn(step=1,default=0)})
     try:
-        plan=market_sales.plan(selected,edits,additions.to_dict('records'),matcher)
+        plan=market_sales.plan(selected,edits,[],matcher)
     except ValueError as e:
         st.warning(str(e)); return
     if not plan['changes']: return

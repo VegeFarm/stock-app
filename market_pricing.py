@@ -211,7 +211,13 @@ def read_prices(ws,header,cfg):
             if d<=0 or d!=int(d): raise ValueError()
             price=int(d)
         except (ValueError,ArithmeticError): price=None; issue=issue or '일반상품 판매가 확인 필요'
-        normal.append({'product':p,'title':title,'price':price,'issue':issue})
+        stock=None
+        if '재고수량' in cols:
+            try:
+                quantity=dec(str(ws.cell(row,cols['재고수량']).value).replace(',',''))
+                if quantity>=0 and quantity==int(quantity): stock=int(quantity)
+            except (ValueError,ArithmeticError,TypeError): pass
+        normal.append({'product':p,'title':title,'price':price,'issue':issue,'stock':stock})
     return normal,parents
 
 # Parenthetical approximate weight is auxiliary, not an extra sale quantity.
@@ -314,6 +320,15 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
                 rec=int(amount); row['recommended']=rec
                 if not low<=rec<=high: raise ValueError(f'고정 판매가가 옵션가 허용 범위({low:,}~{high:,}원)를 벗어남')
                 row.update(apply=rec,status='정상',reason='고정 판매가 적용 (기준 일반상품 불필요)')
+                # Fixed prices do not depend on a normal product. Find a reference
+                # for inventory only; failure must never invalidate the fixed price.
+                if matched:
+                    try:
+                        factors=conversion_factors(display,expression,sale,conversion_errors)
+                        target='g' if unit!='g' and unit in factors else unit
+                        _,c,_,_,_=select_reference(by_name[norm(display)],target,None,factors,'proportional')
+                        row['stock_reference_id']=c['product']
+                    except (ValueError,ArithmeticError,TypeError,KeyError): pass
             else:
                 # Ratio uses the selling price of the selected SKU directly, not grams.
                 factors={} if method=='ratio' else conversion_factors(display,expression,sale,conversion_errors)
