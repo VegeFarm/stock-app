@@ -690,45 +690,20 @@ def _show_price_group_frame(groups):
     st.dataframe(styled,hide_index=True,use_container_width=True,column_config=config)
 
 
-def _price_reference_rows(results):
-    # A reference can be shared by several categories; display it once.
-    refs={}
-    for r in results:
-        if r['reference']:
-            key=(r['reference'],r['reference_spec'],r['reference_price'])
-            refs.setdefault(key,{'상품명':key[0],'기준규격':key[1],'기준판매가':key[2]})
-    return list(refs.values())
-
-
-def _price_group_edits(groups,values,mp):
-    """Expand a single chosen price to all original option IDs, never their labels."""
-    if len(groups)!=len(values): raise ValueError('가격 편집 목록이 변경되었습니다. 다시 계산하세요.')
-    prices={}
-    for group,v in zip(groups,values):
-        if group['status'] in ('설정 확인 필요','판매 제한') or pd.isna(v): continue
-        d=mp.dec(v)
-        if d!=int(d) or d<0: raise ValueError('적용 판매가는 0 이상의 정수로 입력하세요.')
-        for r in group['members']:
-            prices[(r['product'],r['id'])]=int(d)
-    return prices
-
-
 def _price_calculation(cfg,a,rows,source,matcher,price_inputs):
     import hashlib
     import market_pricing as mp
     conf=mp.validate(cfg.get('pricing',{}))
     rule_text=a['load_rules_text']()
     expression,sale,conversion_errors=a['read_total_unit_rules'](rule_text)
-    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'price-stock-v2'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'price-stock-v3'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
     cached=st.session_state.get('market_price_result')
     recalc=st.button('가격 재계산',use_container_width=True,key='market_price_calculate')
-    if recalc:
-        st.session_state['market_price_edit_revision']=st.session_state.get('market_price_edit_revision',0)+1
     if recalc or not cached or cached[0]!=token:
         normal,parents=price_inputs
         results=mp.calculate(rows,normal,parents,conf,matcher,catalog=cfg['options'],expression=expression,sale=sale,conversion_errors=conversion_errors)
         cached=(token,results); st.session_state['market_price_result']=cached
-    results=cached[1]
+    results=[dict(r) for r in cached[1]]
     groups=_price_group_rows(results,mp)
     # The grouped display and all export paths must use the same fail-closed state.
     for group in groups:
@@ -736,46 +711,14 @@ def _price_calculation(cfg,a,rows,source,matcher,price_inputs):
             for r in group['members']:
                 if r['status']!='판매 제한':
                     r.update(apply=None,status='설정 확인 필요',reason=r['reason'] or group['record']['확인 내용'])
-    with st.expander('💰 가격 자동 계산',expanded=False):
-        st.caption('최신 수정양식과 저장된 가격책정·판매 단위 환산 규칙을 사용합니다. 설정 저장 후 다시 들어오면 자동 재계산합니다.')
-        st.caption(f'{len(groups)}개 상품 · 원본 {len(results)}개 옵션 / 동일 상품은 한 번만 표시합니다.')
-        _show_price_group_frame(groups)
-        st.caption('추천가 글씨: 하늘색 = 인상, 연분홍 = 인하, 기본색 = 동일 또는 비교 불가')
-        normal,_=price_inputs
-        excluded=set(conf['excluded'])
-        excluded_rows=[{'상품번호':r['product'],'상품명':r['title']} for r in normal if r['product'] in excluded]
-        with st.expander(f'🚫 가격책정 제외 상품 ({len(excluded_rows)}개)',expanded=False):
-            if excluded_rows: st.dataframe(pd.DataFrame(excluded_rows),hide_index=True,use_container_width=True)
-            else: st.caption('제외 목록에 해당하는 일반상품이 없습니다.')
-        refs=_price_reference_rows(results)
-        with st.expander(f'📋 기준 일반상품 ({len(refs)}개)',expanded=False):
-            if refs:
-                frame=pd.DataFrame(refs)
-                config=_price_display_columns(frame,('기준판매가',))
-                st.dataframe(frame,hide_index=True,use_container_width=True,column_config=config)
-            else: st.caption('선정된 기준 일반상품 없음')
     issues=[g for g in groups if g['status']=='설정 확인 필요']
     if issues:
         with st.expander(f'⚠️ 설정 확인 필요 상품 ({len(issues)}개)',expanded=False):
             _show_price_group_frame(issues)
             st.caption('구체적인 원인은 확인 내용 열을 참조하세요. 가격책정 규칙 또는 판매 단위 환산 규칙을 저장한 후 다시 계산하면 됩니다.')
-    editable=[g for g in groups if g['status'] not in ('설정 확인 필요','판매 제한')]
-    prices={}
-    if editable:
-        frame=pd.DataFrame([{'옵션명':g['record']['옵션명'],'현재 판매가':g['record']['현재 판매가'],'적용 판매가':g['editor_price']} for g in editable])
-        price_columns=_price_display_columns(frame,('현재 판매가','적용 판매가'))
-        price_columns['적용 판매가']=st.column_config.NumberColumn(min_value=0,step=1,required=False,format='%,d')
-        with st.expander('💰 추천가 반영 및 개별 가격 수정',expanded=False):
-            edited=st.data_editor(frame,hide_index=True,disabled=['옵션명','현재 판매가'],num_rows='fixed',key='market_price_group_ed_'+token+'_'+str(st.session_state.get('market_price_edit_revision',0)),use_container_width=True,column_config=price_columns)
-            prices=_price_group_edits(editable,edited['적용 판매가'],mp)
-            for r in results:
-                k=market_sales.option_identity(r)
-                if k in prices:
-                    low,high=mp.option_bounds(r['base'])
-                    if not low<=prices[k]<=high:
-                        raise ValueError(f"{r['label']}: 적용 판매가는 {low:,}~{high:,}원 범위여야 합니다.")
-            st.caption('빈칸은 기존 가격 유지입니다. 설정 확인 필요·판매 제한 상품은 수정하지 않습니다.')
-    colors={market_sales.option_identity(r):g['color'] for g in groups for r in g['members']}
+    # No editor state is consulted: the final validated calculation is authoritative.
+    prices=market_sales.automatic_prices(results)
+    colors=market_sales.applied_price_colors(results,prices)
     return results,prices,colors,token
 
 
@@ -838,14 +781,19 @@ def _sales_frame(selected,matcher,prices=None,results=None,stocks=None):
         target=(prices or {}).get(key)
         status=calc.get('status','')
         extra=target-calc['base'] if target is not None and status not in ('설정 확인 필요','판매 제한') else r['price']
-        records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':0 if status=='판매 제한' else (stocks or {}).get(key,r['stock']),**({'상태':'설정 확인 필요' if status=='설정 확인 필요' else ('판매 제한' if status=='판매 제한' else '')} if results is not None else {})})
+        records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':0 if status=='판매 제한' else (stocks or {}).get(key,r['stock']),**({'상태':status if status in ('설정 확인 필요','판매 제한','상한선 적용') else ''} if results is not None else {})})
     return pd.DataFrame(records)
 
 
-def _sales_style(df,selected,colors):
+def _sales_style(df,selected,colors,managed):
     def style_row(r):
-        color=colors.get(market_sales.option_identity(selected[r.name]),'')
-        return ['color: #DC2626; font-weight: bold' if c=='변경 재고' and r.get('상태')=='판매 제한' else ('color: '+color if c=='추가금액' and color else '') for c in df.columns]
+        key=market_sales.option_identity(selected[r.name])
+        color=colors.get(key,'')
+        return [
+            'color: #16A34A; font-weight: bold' if c=='옵션명' and managed.get(key,False) else
+            'color: #DC2626; font-weight: bold' if c=='변경 재고' and r.get('상태')=='판매 제한' else
+            'color: '+color if c=='추가금액' and color else ''
+            for c in df.columns]
     return df.style.apply(style_row,axis=1)
 
 
@@ -876,69 +824,21 @@ def render_manual_stock(cfg,a):
         bulk_products=None; st.warning(str(e))
     if normal and all(r.get('stock') is None for r in normal):
         st.warning('일반상품 재고수량을 확인할 수 없어 자동 재고 100 설정을 건너뜁니다.')
-    defaults=market_sales.automatic_stocks(rows,results,normal,bulk_products,matcher)
-    available=[c for c in market.CATEGORIES if any(r['category']==c for r in rows)]
-    if not available: st.warning('등록된 옵션이 없습니다.'); return
-    cat=st.selectbox('카테고리 선택 (직접 수정 대상)',available,key='market_sales_category_수동')
-    st.caption('재고일괄변경 미등록 품목은 기준 일반상품 재고 30 이상이면 100으로 설정합니다. 판매 제한은 빨간색 0, 설정 확인 필요는 기존 가격·재고 유지입니다.')
-    st.caption('추가금액 색상은 추천가와 같습니다. 상품 추가는 상품목록 관리에서 진행하세요.')
-    # Streamlit only supports Styler on non-editable cells; keep the visible
-    # result table styled and expose separate category editors.
-    stock_token=hashlib.sha256(repr([(market_sales.option_identity(r),r['status'],defaults[market_sales.option_identity(r)]) for r in results]).encode()).hexdigest()[:12]
-    by_cat={c:[r for r in rows if r['category']==c] for c in available}
-    all_edits={}; ignored_stock_edits=False
+    # Read the saved bulk product list on every render, independent of price caching.
+    managed=market_sales.bulk_membership(rows,results,normal,bulk_products,matcher)
+    stocks=market_sales.automatic_stocks(rows,results,normal,bulk_products,matcher,managed=managed)
+    if not rows: st.warning('등록된 옵션이 없습니다.'); return
+    st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 30 이상이면 100으로 설정합니다.')
+    st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색, 변동 없음은 기본색. 판매 제한은 빨간색 0, 설정 확인 필요는 기존 가격·재고 유지입니다.')
+    if bulk_products is None:
+        st.caption('재고일괄변경 목록을 확인할 수 없어 등록 품목 색상 표시도 건너뜁니다.')
     for c,col in zip(market.CATEGORIES,st.columns(3)):
         with col:
-            selected=by_cat.get(c,[])
+            selected=[r for r in rows if r['category']==c]
             st.markdown(f'**{c}** ({len(selected)}개)')
             if not selected: st.caption('등록된 옵션 없음'); continue
-            df=_sales_frame(selected,matcher,prices,by_key,defaults)
-            table_slot=st.container()
-            editor_key='market_sales_manual_edit_'+source+'_'+stock_token+'_'+c
-            with st.expander('직접 수정',expanded=(c==cat)):
-                st.caption('옵션명 변경·삭제 전 재고 0 적용 및 재조회가 필요합니다. 신규 옵션은 상품목록 관리에서 추가하세요.')
-                st.data_editor(df[['옵션명','변경 재고']].assign(삭제=False),hide_index=True,num_rows='fixed',key=editor_key,use_container_width=True,column_config={'변경 재고':st.column_config.NumberColumn(min_value=0,step=1,required=True)})
-            edits=market_sales.editor_edits(df.to_dict('records'),st.session_state.get(editor_key,{}))
-            for i,(r,e) in enumerate(zip(selected,edits)):
-                status=by_key[market_sales.option_identity(r)]['status']
-                if status in ('판매 제한','설정 확인 필요'):
-                    expected=0 if status=='판매 제한' else r['stock']
-                    ignored_stock_edits |= e['변경 재고']!=expected
-                    e['변경 재고']=expected
-                df.at[i,'변경 재고']=e['변경 재고']
-            all_edits[c]=edits
-            with table_slot:
-                st.dataframe(_sales_style(df,selected,colors),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d'),'변경 재고':st.column_config.NumberColumn(format='%,d')})
-    if ignored_stock_edits: st.warning('판매 제한·설정 확인 필요 상품의 수동 재고 입력은 반영하지 않습니다.')
-    structural=[]; stocks={}
-    for c,selected in by_cat.items():
-        edits=all_edits[c]
-        has_structure=any(e.get('삭제') or e['옵션명']!=r['label'] for r,e in zip(selected,edits))
-        if has_structure:
-            # Structural files use original stock; ignore automated defaults,
-            # while rejecting a simultaneous explicit stock edit.
-            raw_edits=[]
-            for r,e in zip(selected,edits):
-                k=market_sales.option_identity(r)
-                if e['변경 재고']!=defaults[k] and e['변경 재고']!=r['stock']:
-                    raise ValueError('옵션 구성 변경과 직접 재고 수정은 별도로 진행하세요.')
-                raw_edits.append({**e,'변경 재고':r['stock']})
-            structural.append(market_sales.plan(selected,raw_edits,[],matcher))
-        else:
-            for r,e in zip(selected,edits): stocks[market_sales.option_identity(r)]=market_sales.integer(e['변경 재고'],'변경 재고')
-    if structural:
-        st.warning('옵션 구성 변경과 가격·재고 통합 수정은 별도로 진행하세요. 아래 초안에는 자동 가격·재고 변경을 반영하지 않습니다.')
-        for plan in structural:
-            st.dataframe(pd.DataFrame(plan['changes']),hide_index=True,use_container_width=True)
-            fingerprint=hashlib.sha256(json.dumps(plan,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
-            if st.checkbox('옵션 구성 변경 및 업로드 검증 필요 확인',key='market_structure_confirm_'+fingerprint):
-                wb=load_workbook(io.BytesIO(data))
-                try:
-                    market_sales.export_excel(wb.active,header,rows,plan)
-                    out=io.BytesIO(); wb.save(out)
-                    st.download_button('옵션 구성 수정양식 (검증용 초안)',out.getvalue(),'천원의장보기_옵션수정_검증용초안.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_structure_dl_'+fingerprint)
-                finally: wb.close()
-        return
+            df=_sales_frame(selected,matcher,prices,by_key,stocks)
+            st.dataframe(_sales_style(df,selected,colors,managed),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d'),'변경 재고':st.column_config.NumberColumn(format='%,d')})
     changes=[]
     for r in rows:
         k=market_sales.option_identity(r); calc=by_key[k]; status=calc['status']

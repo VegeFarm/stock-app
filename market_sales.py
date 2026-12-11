@@ -180,7 +180,7 @@ def export_price_stock(ws,header,rows,results,prices,stocks):
             if new_stock!=r['stock']: quantities[i]=str(new_stock)
         price_changed=extras!=old_prices; stock_changed=quantities!=old_stocks
         if price_changed and not any(integer(v,'옵션가',-99999999)==0 for v in extras):
-            raise ValueError(group[0]['category']+': 옵션가 0원인 상품이 최소 1개 필요합니다. 개별 가격 수정에서 기본 판매가와 같은 상품을 지정하세요.')
+            raise ValueError(group[0]['category']+': 옵션가 0원인 상품이 최소 1개 필요합니다. 가격책정 규칙의 상품별 예외설정에서 기본 판매가와 같은 상품을 지정한 뒤 가격 재계산을 누르세요.')
         if price_changed or stock_changed: writes[n]=(extras if price_changed else None,quantities if stock_changed else None)
     if not writes: raise ValueError('가격 또는 재고 변경 대상이 없습니다.')
     for n,(extras,quantities) in writes.items():
@@ -236,13 +236,58 @@ def bulk_managed(option,reference,products,matcher):
     return False
 
 
-def automatic_stocks(rows,results,normal,bulk_products,matcher):
+def automatic_prices(results):
+    """Return final selling prices without depending on an editor or widget state."""
+    import market_pricing as mp
+    prices={}
+    for r in results:
+        if r['status'] not in ('정상','상한선 적용'): continue
+        if r.get('apply') is None: raise ValueError(f"{r['label']}: 적용 판매가 없음. 설정을 확인하세요.")
+        price=integer(r['apply'],'적용 판매가')
+        low,high=mp.option_bounds(r['base'])
+        if not low<=price<=high:
+            raise ValueError(f"{r['label']}: 적용 판매가는 {low:,}~{high:,}원 범위여야 합니다.")
+        prices[option_identity(r)]=price
+    return prices
+
+
+def applied_price_colors(results,prices):
+    """Per option, compare the exported price (not the uncapped recommendation)."""
+    colors={}
+    for r in results:
+        key=option_identity(r); target=prices.get(key); current=r.get('current')
+        if r['status'] not in ('정상','상한선 적용') or target is None or current is None:
+            colors[key]=''
+        else:
+            colors[key]='#38BDF8' if target>current else '#F4A6C1' if target<current else ''
+    return colors
+
+
+def bulk_membership(rows,results,normal,bulk_products,matcher):
+    """One membership map for both table styling and the inventory exclusion.
+
+    Even restricted or unresolved options can be identified by their option label.
+    When available, the actual pricing reference title is also considered.
+    """
+    if bulk_products is None: return {}
+    by_key={option_identity(r):r for r in results}
+    refs={str(r['product']):r for r in normal}
+    out={}
+    for row in rows:
+        key=option_identity(row); calc=by_key[key]
+        ref=refs.get(str(calc.get('reference_id') or calc.get('stock_reference_id') or ''),{})
+        out[key]=bulk_managed(row,ref,bulk_products,matcher)
+    return out
+
+
+def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
     """Default stock changes only for this manual workbook; no API writes.
 
     Threshold uses the exact pricing reference ID (or a fixed-price stock-only reference).
     Missing/invalid reference stock, unresolved settings, bulk-managed and disabled options
     keep the original stock. Restriction always wins, including bulk-managed items.
     """
+    if managed is None: managed=bulk_membership(rows,results,normal,bulk_products,matcher)
     by_key={option_identity(r):r for r in results}
     refs={str(r['product']):r for r in normal}
     out={}
@@ -252,7 +297,7 @@ def automatic_stocks(rows,results,normal,bulk_products,matcher):
         if status=='판매 제한': stock=0
         elif status in ('정상','상한선 적용') and row.get('enabled',True) and bulk_products is not None:
             ref=refs.get(str(calc.get('reference_id') or calc.get('stock_reference_id') or ''))
-            if ref is not None and ref.get('stock') is not None and ref['stock']>=30 and not bulk_managed(row,ref,bulk_products,matcher):
+            if ref is not None and ref.get('stock') is not None and ref['stock']>=30 and not managed.get(key,False):
                 stock=100
         out[key]=stock
     return out
