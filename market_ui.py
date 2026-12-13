@@ -525,94 +525,101 @@ def render_pricing(cfg,a):
         if rule['method']!='proportional' and not catalog_rows.get(rule['name']):
             choices.setdefault(rule['name'],[])
     names=sorted(choices)
-    with st.container(key='market_price_search_align'):
-        st.markdown('상품명 검색')
-        name=st.selectbox('상품명 검색',names,index=None,placeholder='상품명 검색 또는 선택',key='market_price_rule_name',label_visibility='collapsed')
-    if name:
-        group=choices[name]
-        existing=None; spec_error=''; u=q=None
-        try:
-            existing=mp.find_rule(conf['rules'],group[0]['label'],matcher) if group else next((r for r in conf['rules'] if r['name']==name),None)
-            # All options linked to an existing rule must agree, including duplicate categories.
-            u,q=mp.catalog_spec(catalog_rows.get(existing['name'],[]) if existing else group)
-        except ValueError as e:
-            spec_error=str(e)
-        old=existing or {'name':(group[0]['name'] if group and not group[0]['matched'] else name),'title':'','base_qty':1,'unit':u or 'g','qty':float(q or 1),'method':'proportional','amount':float(q or 1)}
-        changed=bool(existing and u is not None and existing['method']!='proportional' and (u,q)!=(old['unit'],mp.dec(old['qty'])))
-        if spec_error: st.warning(spec_error)
-        elif changed: st.warning(f"판매 규격 변경: {old['qty']:g}{old['unit']} → {q:g}{u}. 예외 설정값을 확인하고 상품별 규칙을 다시 저장하세요. 저장 전까지 자동 가격 변경을 보류합니다.")
-        # Outside a form so changing the method immediately changes the editable field.
-        # Include the saved rule and live spec in the key to reset stale widget state
-        # when a rule is saved/deleted or the catalog is refreshed.
-        from hashlib import sha256
-        identity=sha256(json.dumps([name,old,u,str(q)],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
-        key='market_price_product_'+identity
-        c1,c2=st.columns(2)
-        with c1:
-            st.text_input('장보기 적용 규격 수량',value=str(int(q)) if q is not None else '—',disabled=True,key=key+'_qty')
-        with c2:
-            st.text_input('장보기 적용 규격 단위',value=u or '—',disabled=True,key=key+'_unit')
-        st.caption('판매 규격은 상품목록 관리에서 자동으로 가져옵니다. 예외 규격 변경 시 확인 후 다시 저장하세요.')
-        st.divider()
-        methods={'proportional':'기본 규칙 적용 (자동 선정)','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
-        method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k],key=key+'_method')
-        if method=='proportional':
-            amount=int(q) if q is not None else None
-            st.text_input('예외 설정값',value=str(amount) if amount is not None else '—',disabled=True,key=key+'_automatic_amount')
-            st.caption('기본 규칙은 상품목록의 판매 규격을 자동으로 사용합니다.')
-        else:
-            # Do not carry a number from a different pricing method into a new exception.
-            initial=max(1,mp.integer_display(old['amount'])) if method==old['method'] else None
-            amount=st.number_input('예외 설정값 (나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
-            if method=='fixed': st.caption('기준 일반상품이 없어도 입력한 가격을 그대로 적용합니다. 배송비 가산·반올림 없이 최소 판매가 및 옵션가 한도만 검사합니다.')
-            if method==old['method'] and mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
-                st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
-        ref=''
-        if method=='ratio':
-            ref=st.text_input('기준 일반상품번호 (선택)',value=old.get('reference_product',''),key=key+'_reference',help='일반상품 판매 단위가 섞여 있으면 기준 상품번호를 지정하세요.').strip()
-        if st.button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error) or amount is None or q is None,key=key+'_save'):
-            rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount,'reference_product':ref}
-            cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
-    labels={'proportional':'기본 규칙 적용','ratio':'판매가 비율','fixed':'고정 판매가'}
-    exceptions=[r for r in conf['rules'] if r['method']!='proportional']
-    st.markdown(f'#### 등록된 예외 규칙 ({len(exceptions)}종)')
-    if not exceptions:
-        st.caption('등록된 예외 규칙 없음'); return
-    records=[]
-    for r in exceptions:
-        try:
-            unit,qty=mp.catalog_spec(catalog_rows.get(r['name'],[]))
-            spec=f'{int(qty)}{unit}'
-            status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '설정 확인 필요'
-        except ValueError as e:
-            spec='—'; status=str(e)
-        records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']], '설정값':r['amount'], '기준 일반상품번호':r.get('reference_product',''), '상태':status,'규격 확인':False,'삭제':False})
-    from hashlib import sha256
-    table_key='market_price_exceptions_'+sha256(json.dumps([conf['rules'],records],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
-    st.caption('표에서 방식·설정값을 직접 수정하세요. 삭제할 행은 맨 오른쪽 삭제에 체크하세요. 삭제하면 해당 상품은 기본 자동 계산으로 전환됩니다. 판매가 비율은 필요할 때 기준 일반상품번호를 입력하고, 변경된 규격은 확인 체크 후 저장하세요.')
-    with st.form(table_key+'_form'):
-        edited=st.data_editor(pd.DataFrame(records),hide_index=True,num_rows='fixed',use_container_width=True,key=table_key+'_editor',height=min(650,38+35*len(records)),disabled=['상품명','장보기 규격','상태'],column_config={
-            '방식':st.column_config.SelectboxColumn(options=list(labels.values()),required=True),
-            '설정값':st.column_config.NumberColumn(min_value=1,step=1,required=True),
-            '기준 일반상품번호':st.column_config.TextColumn(help='판매가 비율 방식만 사용'),
-            '규격 확인':st.column_config.CheckboxColumn(help='변경된 판매 규격 확인 후 체크'),
-            '삭제':st.column_config.CheckboxColumn(help='체크하면 예외 규칙만 삭제하고 기본 자동 계산으로 전환')})
-        c_save,c_delete=st.columns(2)
-        save_changes=c_save.form_submit_button('💾 예외 규칙 변경사항 저장',use_container_width=True)
-        delete_selected=c_delete.form_submit_button('🗑️ 선택한 예외 규칙 삭제',use_container_width=True)
-        st.caption('선택 삭제 버튼은 체크한 예외만 삭제하며, 다른 행의 미저장 수정은 반영하지 않습니다.')
-        if save_changes or delete_selected:
+    left,right=st.columns([1,1],gap='large')
+    with left:
+        with st.container(key='market_price_search_align'):
+            st.markdown('상품명 검색')
+            name=st.selectbox('상품명 검색',names,index=0 if names else None,placeholder='상품명 검색 또는 선택',key='market_price_rule_name_v2',label_visibility='collapsed')
+        if name:
+            group=choices[name]
+            existing=None; spec_error=''; u=q=None
             try:
-                edited_rows=edited.to_dict('records')
-                if delete_selected:
-                    selected={r['상품명'] for r in edited_rows if r.get('삭제',False)}
-                    if not selected: raise ValueError('삭제할 예외 규칙에 체크하세요.')
-                    edited_rows=[{**r,'삭제':r['상품명'] in selected} for r in records]
-                updated=mp.edit_exception_rules(conf['rules'],records,edited_rows,catalog_rows,labels)
-                if updated==conf['rules']: st.info('변경사항이 없습니다.')
-                else:
-                    cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
-            except (ValueError,ArithmeticError,TypeError) as e: st.error(str(e))
+                existing=mp.find_rule(conf['rules'],group[0]['label'],matcher) if group else next((r for r in conf['rules'] if r['name']==name),None)
+                # All options linked to an existing rule must agree, including duplicate categories.
+                u,q=mp.catalog_spec(catalog_rows.get(existing['name'],[]) if existing else group)
+            except ValueError as e:
+                spec_error=str(e)
+            old=existing or {'name':(group[0]['name'] if group and not group[0]['matched'] else name),'title':'','base_qty':1,'unit':u or 'g','qty':float(q or 1),'method':'proportional','amount':float(q or 1)}
+            changed=bool(existing and u is not None and existing['method']!='proportional' and (u,q)!=(old['unit'],mp.dec(old['qty'])))
+            if spec_error: st.warning(spec_error)
+            elif changed: st.warning(f"판매 규격 변경: {old['qty']:g}{old['unit']} → {q:g}{u}. 예외 설정값을 확인하고 상품별 규칙을 다시 저장하세요. 저장 전까지 자동 가격 변경을 보류합니다.")
+            # Outside a form so changing the method immediately changes the editable field.
+            # Include the saved rule and live spec in the key to reset stale widget state
+            # when a rule is saved/deleted or the catalog is refreshed.
+            from hashlib import sha256
+            identity=sha256(json.dumps([name,old,u,str(q)],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+            key='market_price_product_'+identity
+            c1,c2=st.columns(2)
+            with c1:
+                st.text_input('장보기 적용 규격 수량',value=str(int(q)) if q is not None else '—',disabled=True,key=key+'_qty')
+            with c2:
+                st.text_input('장보기 적용 규격 단위',value=u or '—',disabled=True,key=key+'_unit')
+            st.caption('판매 규격은 상품목록 관리에서 자동으로 가져옵니다. 예외 규격 변경 시 확인 후 다시 저장하세요.')
+            st.divider()
+            methods={'proportional':'기본 규칙 적용 (자동 선정)','ratio':'일반상품 판매가의 1/N','fixed':'고정 판매가'}
+            method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k],key=key+'_method')
+            if method=='proportional':
+                amount=int(q) if q is not None else None
+                st.text_input('예외 설정값',value=str(amount) if amount is not None else '—',disabled=True,key=key+'_automatic_amount')
+                st.caption('기본 규칙은 상품목록의 판매 규격을 자동으로 사용합니다.')
+            else:
+                # Do not carry a number from a different pricing method into a new exception.
+                initial=max(1,mp.integer_display(old['amount'])) if method==old['method'] else None
+                amount=st.number_input('예외 설정값 (나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
+                if method=='fixed': st.caption('기준 일반상품이 없어도 입력한 가격을 그대로 적용합니다. 배송비 가산·반올림 없이 최소 판매가 및 옵션가 한도만 검사합니다.')
+                if method==old['method'] and mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
+                    st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
+            ref=''
+            if method=='ratio':
+                ref=st.text_input('기준 일반상품번호 (선택)',value=old.get('reference_product',''),key=key+'_reference',help='일반상품 판매 단위가 섞여 있으면 기준 상품번호를 지정하세요.').strip()
+            if st.button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error) or amount is None or q is None,key=key+'_save'):
+                rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount,'reference_product':ref}
+                cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
+        else:
+            st.caption('상품목록 관리에서 장보기 상품을 먼저 등록하세요.')
+    with right:
+        labels={'proportional':'기본 규칙 적용','ratio':'판매가 비율','fixed':'고정 판매가'}
+        exceptions=[r for r in conf['rules'] if r['method']!='proportional']
+        st.markdown(f'#### 등록된 예외 규칙 ({len(exceptions)}종)')
+        if not exceptions:
+            st.caption('등록된 예외 규칙 없음'); return
+        records=[]
+        for r in exceptions:
+            try:
+                unit,qty=mp.catalog_spec(catalog_rows.get(r['name'],[]))
+                spec=f'{int(qty)}{unit}'
+                status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '설정 확인 필요'
+            except ValueError as e:
+                spec='—'; status=str(e)
+            records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']], '설정값':r['amount'], '기준 일반상품번호':r.get('reference_product',''), '상태':status,'규격 확인':False,'삭제':False})
+        from hashlib import sha256
+        table_key='market_price_exceptions_'+sha256(json.dumps([conf['rules'],records],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+        st.caption('표에서 방식·설정값을 직접 수정하세요. 삭제할 행은 맨 오른쪽 삭제에 체크하세요. 삭제하면 해당 상품은 기본 자동 계산으로 전환됩니다. 판매가 비율은 필요할 때 기준 일반상품번호를 입력하고, 변경된 규격은 확인 체크 후 저장하세요.')
+        with st.form(table_key+'_form'):
+            edited=st.data_editor(pd.DataFrame(records),hide_index=True,num_rows='fixed',use_container_width=True,key=table_key+'_editor',height=min(650,38+35*len(records)),disabled=['상품명','장보기 규격','상태'],column_config={
+                '방식':st.column_config.SelectboxColumn(options=list(labels.values()),required=True),
+                '설정값':st.column_config.NumberColumn(min_value=1,step=1,required=True),
+                '기준 일반상품번호':st.column_config.TextColumn(help='판매가 비율 방식만 사용'),
+                '규격 확인':st.column_config.CheckboxColumn(help='변경된 판매 규격 확인 후 체크'),
+                '삭제':st.column_config.CheckboxColumn(help='체크하면 예외 규칙만 삭제하고 기본 자동 계산으로 전환')})
+            c_save,c_delete=st.columns([1,1],gap='small')
+            with c_save:
+                save_changes=st.form_submit_button('💾 예외 규칙 변경사항 저장',use_container_width=True)
+            with c_delete:
+                delete_selected=st.form_submit_button('🗑️ 선택한 예외 규칙 삭제',use_container_width=True)
+            st.caption('선택 삭제 버튼은 체크한 예외만 삭제하며, 다른 행의 미저장 수정은 반영하지 않습니다.')
+            if save_changes or delete_selected:
+                try:
+                    edited_rows=edited.to_dict('records')
+                    if delete_selected:
+                        selected={r['상품명'] for r in edited_rows if r.get('삭제',False)}
+                        if not selected: raise ValueError('삭제할 예외 규칙에 체크하세요.')
+                        edited_rows=[{**r,'삭제':r['상품명'] in selected} for r in records]
+                    updated=mp.edit_exception_rules(conf['rules'],records,edited_rows,catalog_rows,labels)
+                    if updated==conf['rules']: st.info('변경사항이 없습니다.')
+                    else:
+                        cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
+                except (ValueError,ArithmeticError,TypeError) as e: st.error(str(e))
 
 
 def _price_group_rows(results,mp):
@@ -722,6 +729,42 @@ def _price_calculation(cfg,a,rows,source,matcher,price_inputs):
     return results,prices,colors,token
 
 
+def _reference_option_frame(results, normal):
+    """Display the exact selected SKU, never independently choose a new reference."""
+    import market_pricing as mp
+    normal_by_id={str(r['product']):r for r in normal}
+    records=[]
+    seen=set()
+    for r in results:
+        label=market.option_text(r['label'])
+        ref_id=str(r.get('reference_id') or r.get('stock_reference_id') or '')
+        normal_row=normal_by_id.get(ref_id,{}) if ref_id else {}
+        title=r.get('reference') or normal_row.get('title') or ''
+        spec=r.get('reference_spec') or ''
+        # Fixed-price calculations only return stock_reference_id. Read the
+        # sale spec from that same SKU, without running selection again.
+        if ref_id and title and not spec:
+            try:
+                unit,qty,ranged=mp.sale_spec(title)
+                if not ranged: spec=f'{qty:f}{unit}'
+            except (ValueError,ArithmeticError,TypeError):
+                pass
+        # Merge identical duplicate-category options, not conflicting references.
+        key=(label,ref_id,title,spec)
+        if key in seen: continue
+        seen.add(key)
+        records.append({'옵션명':label,'상품명':title or '—','중량':spec or '—','상품번호':ref_id or '—'})
+    records.sort(key=lambda r:(r['옵션명'].casefold(),r['상품번호'],r['상품명'],r['중량']))
+    return pd.DataFrame(records,columns=['옵션명','상품명','중량','상품번호'])
+
+
+def _show_reference_options(results, normal):
+    with st.expander('옵션별 기준 일반상품',expanded=False):
+        frame=_reference_option_frame(results,normal)
+        st.dataframe(frame,hide_index=True,use_container_width=True,height=min(850,38+35*len(frame)))
+        st.caption('고정 판매가는 가격 계산에 기준 상품이 필요하지 않으므로, 재고 판단용으로 선정된 일반상품만 표시합니다. 기준 상품 미선정은 —로 표시합니다. 중량은 실제 판매 규격(통·개·봉 등 포함)입니다.')
+
+
 def _manual_upload_changed():
     f=st.session_state.get('market_stock_xlsx')
     if f is None: st.session_state.pop('market_stock_file_bytes',None)
@@ -819,6 +862,7 @@ def render_manual_stock(cfg,a):
     results,prices,colors,token=_price_calculation(cfg,a,rows,source,matcher,price_inputs)
     by_key={market_sales.option_identity(r):r for r in results}
     normal,_=price_inputs
+    _show_reference_options(results,normal)
     try: bulk_products=market_sales.load_bulk_products()
     except ValueError as e:
         bulk_products=None; st.warning(str(e))
@@ -847,8 +891,6 @@ def render_manual_stock(cfg,a):
         if extra!=r['price'] or stock!=r['stock']:
             changes.append({'카테고리':r['category'],'옵션명':r['label'],'기존 추가금액':r['price'],'변경 추가금액':extra,'현재 재고':r['stock'],'변경 재고':stock})
     if not changes: st.caption('변경할 가격 또는 재고가 없습니다.'); return
-    with st.expander(f'변경사항 미리보기 ({len(changes)}개 옵션)',expanded=False):
-        st.dataframe(pd.DataFrame(changes),hide_index=True,use_container_width=True)
     if any(r['status']=='설정 확인 필요' for r in results):
         st.warning('설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격과 재고 그대로 다운로드합니다.')
     fingerprint=hashlib.sha256(json.dumps([token,changes],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
