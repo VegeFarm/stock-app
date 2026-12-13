@@ -991,7 +991,10 @@ def _read_manual_upload(data,cfg):
 def _sync_sales_catalog(cfg,rows,matcher,source):
     preview=market.preview_catalog(cfg,rows,matcher)
     events=preview['replace_events']
-    if market.catalog_snapshot(cfg['options'])==market.catalog_snapshot(preview['incoming']): return True
+    # Compare identities/content only; never reorder saved or displayed rows.
+    saved=sorted(market.catalog_snapshot(cfg['options']),key=market.option_key)
+    incoming=sorted(market.catalog_snapshot(preview['incoming']),key=market.option_key)
+    if saved==incoming: return True
     st.markdown('#### 상품목록 변경사항 미리보기')
     st.warning('저장된 상품목록과 최신 엑셀의 옵션 정보가 다릅니다. 상품목록을 업데이트한 후 가격을 계산하세요.')
     if events: _catalog_change_table(events)
