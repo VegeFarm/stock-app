@@ -123,7 +123,7 @@ def option_identity(row):
     return str(row['product']),str(row['id'])
 
 
-def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False):
+def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False,manual_overrides=None):
     """One seller-center modification sheet, only changed market parent rows.
 
     Prices are full selling prices, stocks are absolute. No structural edits.
@@ -139,6 +139,7 @@ def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False):
     calc={option_identity(r):r for r in results}
     if len(source)!=len(rows) or len(calc)!=len(results) or set(source)!=set(calc):
         raise ValueError('원본 옵션과 가격 계산 결과가 일치하지 않습니다.')
+    manual_overrides=validate_stock_overrides(manual_overrides or {},source)
     if (set(prices)|set(stocks))-set(source): raise ValueError('원본에 없는 옵션입니다.')
     groups=defaultdict(list)
     for r in rows: groups[r['row']].append(r)
@@ -164,19 +165,17 @@ def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False):
             if result.get('base')!=base or result.get('label')!=r['label']:
                 raise ValueError('가격 계산 기준이 변경되었습니다. 다시 계산하세요.')
             status=result['status']
-            if force_zero and r['stock']!=0: quantities[i]='0'
-            if status=='판매 제한':
-                if r['stock']!=0: quantities[i]='0'
-                continue
-            if status=='설정 확인 필요': continue
-            target=prices.get(key)
-            if target is not None:
-                new=integer(target,'적용 판매가')
-                low,high=mp.option_bounds(base)
-                if not low<=new<=high:
-                    raise ValueError(f"{r['label']}: 옵션가 허용 범위 {low:,}~{high:,}원 초과 또는 미달")
-                if new-base!=r['price']: extras[i]=str(new-base)
-            new_stock=0 if force_zero else integer(stocks.get(key,r['stock']),'변경 재고')
+            # Price restrictions still protect price edits. Explicit user stock
+            # edits take precedence over automatic stock rules, not price rules.
+            if status not in ('판매 제한','설정 확인 필요'):
+                target=prices.get(key)
+                if target is not None:
+                    new=integer(target,'적용 판매가')
+                    low,high=mp.option_bounds(base)
+                    if not low<=new<=high:
+                        raise ValueError(f"{r['label']}: 옵션가 허용 범위 {low:,}~{high:,}원 초과 또는 미달")
+                    if new-base!=r['price']: extras[i]=str(new-base)
+            new_stock=effective_stock(r,result,stocks,manual_overrides,force_zero=force_zero)
             if new_stock!=r['stock']: quantities[i]=str(new_stock)
         price_changed=extras!=old_prices; stock_changed=quantities!=old_stocks
         if price_changed and not any(integer(v,'옵션가',-99999999)==0 for v in extras):
@@ -283,7 +282,7 @@ def bulk_membership(rows,results,normal,bulk_products,matcher):
 def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=None):
     """Return (stocks, shortages) for this manual workbook; no API writes.
 
-    Threshold uses the exact pricing reference ID (or a fixed-price stock-only reference).
+    Threshold uses the exact pricing reference ID. Fixed-price items retain stock.
     Missing/invalid reference stock, unresolved settings, bulk-managed and disabled options
     keep the original stock. Restriction always wins, including bulk-managed items.
     """
@@ -295,7 +294,7 @@ def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=Non
         key=option_identity(row); calc=by_key[key]
         status=calc['status']; stock=row['stock']
         if status=='판매 제한': stock=0
-        elif status in ('정상','상한선 적용') and row.get('enabled',True) and bulk_products is not None and not managed.get(key,False):
+        elif status in ('정상','상한선 적용') and calc.get('method')!='fixed' and row.get('enabled',True) and bulk_products is not None and not managed.get(key,False):
             ref=refs.get(str(calc.get('reference_id') or calc.get('stock_reference_id') or ''))
             if ref is not None and ref.get('stock') is not None:
                 try:
@@ -312,3 +311,31 @@ def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=Non
 def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
     # Preserve the stock-only interface for callers that do not need display reasons.
     return automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)[0]
+
+
+def validate_stock_overrides(overrides,known):
+    """Validate explicitly edited stock; identity is parent product + option ID."""
+    if set(overrides)-set(known): raise ValueError('원본에 없는 재고 수정 옵션입니다.')
+    return {key:integer(value,'직접 수정 재고') for key,value in overrides.items()}
+
+
+def effective_stock(row,calc,stocks,overrides,*,force_zero=False):
+    key=option_identity(row)
+    if force_zero: return 0
+    if key in overrides: return integer(overrides[key],'직접 수정 재고')
+    if calc['status']=='판매 제한': return 0
+    if calc['status']=='설정 확인 필요' or calc.get('method')=='fixed': return row['stock']
+    return integer(stocks.get(key,row['stock']),'변경 재고')
+
+
+def apply_stock_editor_changes(overrides,edits,keys,automatic):
+    """Apply only edited stock cells, atomically, with stable option identities."""
+    new=dict(overrides)
+    for index,fields in edits.items():
+        i=integer(index,'행 번호',0,len(keys)-1)
+        if set(fields)!={'변경 재고'}: raise ValueError('변경 재고만 수정할 수 있습니다.')
+        key=keys[i]
+        value=integer(fields['변경 재고'],'변경 재고')
+        if value==automatic[key]: new.pop(key,None)
+        else: new[key]=value
+    return new

@@ -307,6 +307,7 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
             if base is None: raise ValueError('카테고리 기본 판매가 없음')
             unit,qty=market.spec_amount(o['label']); rule=find_rule(conf['rules'],o['label'],matcher)
             method=rule['method'] if rule else 'proportional'
+            row['method']=method
             if not matched and method!='fixed': raise ValueError('상품명 매칭 규칙 확인 필요')
             if rule and method!='proportional': check_rule_spec(rule,unit,qty,catalog_rows)
             amount=dec(rule['amount']) if rule else qty
