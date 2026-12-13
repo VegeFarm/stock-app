@@ -261,3 +261,158 @@ def apply_auto_delete(cfg,category,keys):
     if sorted(ms.snapshot([r for r in after if r['product']==p]),key=lambda r:r['id'])!=sorted(desired,key=lambda r:r['id']):
         raise ValueError('삭제 후 재조회 결과 불일치. 판매자센터를 확인하세요.')
     return after
+
+
+# Batch structural edits. Original rows are never mutated; a draft is not a
+# verified Naver snapshot. All validation precedes any workbook/API write.
+def _renumber(desired):
+    out=[]
+    for i,r in enumerate(desired,1):
+        name=market.option_text(r['label'])
+        if not name or any(c in name for c in '\r\n\t'):
+            raise ValueError('옵션명 확인 필요')
+        label=f'{i}. {name}'
+        if len(label)>50: raise ValueError(f'{label}: 옵션명이 50자를 초과합니다.')
+        out.append({**r,'label':label})
+    if len({r['label'] for r in out})!=len(out): raise ValueError('옵션명 중복')
+    return out
+
+
+def _validate_desired(desired,base=None):
+    if not 1<=len(desired)<=500: raise ValueError('카테고리 옵션은 1~500개여야 합니다. 마지막 옵션은 삭제할 수 없습니다.')
+    if not any(r['price']==0 for r in desired): raise ValueError('옵션가 0원인 상품이 최소 1개 필요합니다. 가격책정 규칙을 확인하세요.')
+    if base is not None:
+        low,high=mp.option_bounds(base)
+        for r in desired:
+            if not low<=base+r['price']<=high: raise ValueError(f"{r['label']}: 대상 카테고리 옵션가 허용 범위를 벗어납니다.")
+    for r in desired: ms.integer(r['stock'],'재고')
+
+
+def batch_plan(rows,cfg,operation,entries,matcher=None,bases=None):
+    """entries: additions=(category,name,stock), deletes=(product,id),
+    moves=((product,id), target_category). Renumber only affected parents.
+    Move is simultaneous: remove all outgoing options before resolving targets.
+    """
+    if _signature(rows)!=_signature(cfg['options']): raise ValueError('상품목록과 최신 옵션 정보가 다릅니다. 상품목록을 업데이트하세요.')
+    if not entries: raise ValueError('변경할 상품을 입력하거나 선택하세요.')
+    cats=cfg['categories']; by_key={market.option_key(r):r for r in rows}
+    if len(by_key)!=len(rows): raise ValueError('중복 옵션번호')
+    by_parent={p:[r for r in rows if r['product']==p] for p in cats.values()}
+    if any(not rs for rs in by_parent.values()): raise ValueError('등록된 모든 카테고리의 옵션이 필요합니다.')
+    old={p:ms.snapshot(rs) for p,rs in by_parent.items()}
+    # Full working rows include parent/category for matching. New IDs remain None.
+    work={p:[dict(r) for r in rs] for p,rs in by_parent.items()}
+    affected=set(); selected=[]
+    def parent(cat):
+        if cat not in cats: raise ValueError('카테고리 상품번호를 먼저 저장하세요.')
+        return cats[cat]
+    def same_group(a,b):
+        return _clean_text(a['label'])==_clean_text(b['label']) or _group(a,matcher)==_group(b,matcher)
+    def select(key):
+        key=tuple(str(k) for k in key)
+        if key not in by_key or key in selected: raise ValueError('삭제/이동 대상이 중복되었거나 변경되었습니다. 다시 선택하세요.')
+        selected.append(key); return by_key[key]
+    def add_row(p,cat,name,stock,price=0,enabled=True):
+        name=ms.label(market.option_text(name))
+        if ',' in name: raise ValueError('한 개의 조합형 옵션값에는 쉼표를 넣을 수 없습니다.')
+        return {'id':None,'label':name,'stock':ms.integer(stock,'재고 설정'),'price':price,'enabled':enabled,'product':p,'category':cat}
+    if operation=='add':
+        for cat,name,stock in entries:
+            p=parent(cat); new=add_row(p,cat,name,stock)
+            dup=next((r for rs in work.values() for r in rs if same_group(r,new)),None)
+            if dup: raise ValueError(f"이미 등록된 상품입니다: {dup['category']} / {dup['label']}")
+            work[p].append(new); affected.add(p)
+    elif operation in ('delete','move'):
+        moves=[]
+        for entry in entries:
+            if operation=='delete': src=select(entry)
+            else:
+                key,target=entry; src=select(key); dest=parent(target)
+                if dest==src['product']: raise ValueError('다른 카테고리를 선택하세요.')
+                moves.append((src,target,dest))
+            p=src['product']; affected.add(p)
+            work[p]=[r for r in work[p] if market.option_key(r)!=market.option_key(src)]
+        for src,target,dest in moves:
+            candidates=[r for r in work[dest] if same_group(r,src)]
+            exact=[r for r in candidates if _clean_text(r['label'])==_clean_text(src['label'])]
+            if candidates:
+                if len(candidates)!=1 or len(exact)!=1:
+                    raise ValueError(f"{src['label']}: 대상 카테고리 동일 품목의 규격/원산지를 확인하세요.")
+                continue # retain destination ID, price, stock and order
+            if bases is None: raise ValueError('카테고리 이동에는 수정양식의 기본 판매가가 필요합니다.')
+            p=src['product']; price=bases[p]+src['price']-bases[dest]
+            new=add_row(dest,target,src['label'],0,price,src['enabled'])
+            work[dest].append(new); affected.add(dest)
+    else: raise ValueError('지원하지 않는 작업입니다.')
+    plans={}
+    for p in cats.values():
+        if p not in affected: continue
+        desired=_renumber([{k:r[k] for k in ('id','label','stock','price','enabled')} for r in work[p]])
+        _validate_desired(desired,bases[p] if bases is not None else None)
+        plans[p]={'product':p,'expected':old[p],'desired':desired}
+    return plans,selected
+
+
+def export_batch(data,cfg,operation,entries,matcher):
+    wb,ws,header,cols,rows=_open(data,cfg)
+    try:
+        bases={p:_base(ws,cols,rows,p) for p in cfg['categories'].values()}
+        plans,selected=batch_plan(rows,cfg,operation,entries,matcher,bases)
+        # Preserve the pre-existing two-stage safety policy for deletion/move.
+        # A zero-preparation workbook never changes names or option IDs.
+        zero_keys={k for k in selected if next(r for r in rows if market.option_key(r)==k)['stock']>0}
+        keep=set()
+        if zero_keys:
+            for p in cfg['categories'].values():
+                targets=[r for r in rows if r['product']==p and market.option_key(r) in zero_keys]
+                if not targets: continue
+                n=targets[0]['row']; values=market.lines(ws.cell(n,cols['옵션 재고수량']).value)
+                for r in targets: values[r['index']]='0'
+                ws.cell(n,cols['옵션 재고수량']).value='\n'.join(values); keep.add(n)
+            step='zero'
+        else:
+            for p,plan in plans.items(): keep.add(_write(ws,cols,rows,p,plan['desired']))
+            step=operation
+        _trim(ws,header,cols,keep)
+        return _bytes(wb),{'step':step,'count':len(entries),'parents':len(keep),'zero_count':len(zero_keys)}
+    finally: wb.close()
+
+
+def apply_auto_batch(cfg,operation,entries,matcher):
+    """Preflight every affected parent, then execute sequentially. No blind retry.
+    Existing server requires ALL current options in each edited parent to be zero.
+    New stock is applied only after every structural edit has been verified.
+    """
+    if not os.environ.get('RELAY_BASE_URL','').strip() or not os.environ.get('RELAY_SHARED_TOKEN','').strip():
+        raise ValueError('네이버 API 중계 연결이 설정되지 않았습니다.')
+    if operation not in ('add','delete'): raise ValueError('자동 카테고리 이동은 지원하지 않습니다.')
+    live=market.fetch_live_options(cfg)
+    plans,_=batch_plan(live,cfg,operation,entries,matcher)
+    for p,plan in plans.items():
+        if any(r['stock'] for r in plan['expected']):
+            raise ValueError('기존 API 안전조건: 변경 대상 카테고리 전체 옵션 재고를 먼저 0으로 설정하세요.')
+        existing={r['label'] for r in plan['expected']}
+        if any(r['id'] is None and r['label'] in existing for r in plan['desired']):
+            raise ValueError('신규 옵션명이 기존 옵션명과 충돌합니다.')
+    pending_stock={}
+    def verify(current,p,desired):
+        actual=ms.snapshot([r for r in current if r['product']==p]); by_label={r['label']:r for r in actual}
+        if len(actual)!=len(desired) or len(by_label)!=len(actual): raise ValueError('구성 변경 후 옵션 수 불일치')
+        for r in desired:
+            found=by_label.get(r['label'])
+            if not found or any(found[k]!=r[k] for k in ('price','enabled','stock')) or (r['id'] is not None and found['id']!=r['id']):
+                raise ValueError('옵션 구성/고유번호 재조회 불일치')
+        return by_label
+    for p,plan in plans.items():
+        desired=[{**r,'stock':0} if r['id'] is None else dict(r) for r in plan['desired']]
+        ms.push_structure({**plan,'desired':desired})
+        live=market.fetch_live_options(cfg)
+        found=verify(live,p,desired)
+        for r in plan['desired']:
+            if r['id'] is None and r['stock']:
+                pending_stock[(p,found[r['label']]['id'])]=r['stock']
+    if pending_stock:
+        market.push_live_options(live,absolute=pending_stock)
+        live=market.fetch_live_options(cfg)
+    for p,plan in plans.items(): verify(live,p,plan['desired'])
+    return live
