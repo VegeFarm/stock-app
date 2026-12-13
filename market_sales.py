@@ -125,12 +125,13 @@ def option_identity(row):
     return str(row['product']),str(row['id'])
 
 
-def export_price_stock(ws,header,rows,results,prices,stocks):
+def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False):
     """One seller-center modification sheet, only changed market parent rows.
 
     Prices are full selling prices, stocks are absolute. No structural edits.
     Check every parent before mutating the sheet. Original IDs/labels/usage,
     other columns, base price and multiline positions remain untouched.
+    Explicit force_zero also zeros unresolved, disabled and bulk-managed options.
     """
     import market_pricing as mp
     cols={str(c.value).strip():c.column for c in ws[header] if c.value is not None}
@@ -165,6 +166,7 @@ def export_price_stock(ws,header,rows,results,prices,stocks):
             if result.get('base')!=base or result.get('label')!=r['label']:
                 raise ValueError('가격 계산 기준이 변경되었습니다. 다시 계산하세요.')
             status=result['status']
+            if force_zero and r['stock']!=0: quantities[i]='0'
             if status=='판매 제한':
                 if r['stock']!=0: quantities[i]='0'
                 continue
@@ -176,7 +178,7 @@ def export_price_stock(ws,header,rows,results,prices,stocks):
                 if not low<=new<=high:
                     raise ValueError(f"{r['label']}: 옵션가 허용 범위 {low:,}~{high:,}원 초과 또는 미달")
                 if new-base!=r['price']: extras[i]=str(new-base)
-            new_stock=integer(stocks.get(key,r['stock']),'변경 재고')
+            new_stock=0 if force_zero else integer(stocks.get(key,r['stock']),'변경 재고')
             if new_stock!=r['stock']: quantities[i]=str(new_stock)
         price_changed=extras!=old_prices; stock_changed=quantities!=old_stocks
         if price_changed and not any(integer(v,'옵션가',-99999999)==0 for v in extras):

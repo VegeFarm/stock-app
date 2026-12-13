@@ -717,10 +717,12 @@ def _price_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=False):
                 if r['status']!='판매 제한':
                     r.update(apply=None,status='설정 확인 필요',reason=r['reason'] or group['record']['확인 내용'])
     issues=[g for g in groups if g['status']=='설정 확인 필요']
-    if issues:
-        with st.expander(f'⚠️ 설정 확인 필요 상품 ({len(issues)}개)',expanded=False):
+    with st.expander(f'⚠️ 설정 확인 필요 상품 ({len(issues)}개)',expanded=False):
+        if issues:
             _show_price_group_frame(issues)
             st.caption('구체적인 원인은 확인 내용 열을 참조하세요. 가격책정 규칙 또는 판매 단위 환산 규칙을 저장한 후 다시 계산하면 됩니다.')
+        else:
+            st.caption('설정 확인이 필요한 상품이 없습니다.')
     # No editor state is consulted: the final validated calculation is authoritative.
     prices=market_sales.automatic_prices(results)
     colors=market_sales.applied_price_colors(results,prices)
@@ -764,6 +766,7 @@ def _show_reference_options(results, normal):
 
 
 def _manual_upload_changed():
+    st.session_state.pop('market_manual_force_zero_source',None)
     f=st.session_state.get('market_stock_xlsx')
     if f is None: st.session_state.pop('market_stock_file_bytes',None)
     else: st.session_state['market_stock_file_bytes']=f.getvalue()
@@ -829,13 +832,13 @@ def _sales_frame(selected,matcher,prices=None,results=None,stocks=None,shortages
     return pd.DataFrame(records)
 
 
-def _sales_style(df,selected,colors,managed):
+def _sales_style(df,selected,colors,managed,*,force_zero=False):
     def style_row(r):
         key=market_sales.option_identity(selected[r.name])
         color=colors.get(key,'')
         return [
             'color: #16A34A; font-weight: bold' if c=='옵션명' and managed.get(key,False) else
-            'color: #DC2626; font-weight: bold' if c=='변경 재고' and r.get('상태') in ('판매 제한','기준 재고 부족') else
+            'color: #DC2626; font-weight: bold' if c=='변경 재고' and (force_zero or r.get('상태') in ('판매 제한','기준 재고 부족')) else
             'color: '+color if c=='추가금액' and color else ''
             for c in df.columns]
     return df.style.apply(style_row,axis=1)
@@ -852,16 +855,26 @@ def render_manual_stock(cfg,a):
     if not data: return
     source=hashlib.sha256(data).hexdigest()[:20]
     st.caption('현재 엑셀을 유지합니다. 다른 설정 화면에서 저장하고 돌아와도 재업로드할 필요가 없습니다.')
-    c_clear,c_recalc=st.columns([1,1],gap='small')
+    # Restore the pre-layout button sizing (content width, not stretched).
+    # Keep the three controls on the left, with the remainder as empty space.
+    c_clear,c_recalc,c_zero,_=st.columns([1,1,1,3],gap='small')
     with c_clear:
-        clear=st.button('불러온 엑셀 초기화',use_container_width=True,key='market_manual_clear')
+        clear=st.button('불러온 엑셀 초기화',key='market_manual_clear')
     with c_recalc:
-        recalc=st.button('가격 재계산',use_container_width=True,key='market_price_calculate')
+        recalc=st.button('가격 재계산',key='market_price_calculate')
+    with c_zero:
+        zero=st.button('모든 재고 0',key='market_manual_all_zero')
     if clear:
+        st.session_state.pop('market_manual_force_zero_source',None)
         st.session_state.pop('market_stock_file_bytes',None)
         st.session_state.pop('market_price_result',None)
         st.session_state['market_manual_reset_upload']=True
         st.rerun()
+    if recalc:
+        st.session_state.pop('market_manual_force_zero_source',None)
+    if zero:
+        st.session_state['market_manual_force_zero_source']=source
+    force_zero=st.session_state.get('market_manual_force_zero_source')==source
     rows,header,price_inputs=_read_manual_upload(data,cfg)
     matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
     if not _sync_sales_catalog(cfg,rows,matcher,source): return
@@ -877,9 +890,12 @@ def render_manual_stock(cfg,a):
     # Read the saved bulk product list on every render, independent of price caching.
     managed=market_sales.bulk_membership(rows,results,normal,bulk_products,matcher)
     stocks,shortages=market_sales.automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)
+    if force_zero:
+        stocks={market_sales.option_identity(r):0 for r in rows}
+        st.warning('모든 재고 0 적용 중: 장보기 전체 옵션의 변경 재고를 0으로 설정합니다. 가격 재계산을 누르면 자동 재고 설정으로 돌아갑니다. 다운로드 후 네이버에 업로드해야 실제 반영됩니다.')
     if not rows: st.warning('등록된 옵션이 없습니다.'); return
     st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다.')
-    st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색, 변동 없음은 기본색. 판매 제한·기준 재고 부족은 빨간색 0, 설정 확인 필요는 기존 가격·재고 유지입니다.')
+    st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색, 변동 없음은 기본색. 판매 제한·기준 재고 부족은 빨간색 0, 설정 확인 필요는 기존 가격'+(' 유지(모든 재고 0 우선 적용).' if force_zero else '·재고 유지입니다.'))
     if bulk_products is None:
         st.caption('재고일괄변경 목록을 확인할 수 없어 등록 품목 색상 표시도 건너뜁니다.')
     for c,col in zip(market.CATEGORIES,st.columns(3)):
@@ -888,22 +904,22 @@ def render_manual_stock(cfg,a):
             st.markdown(f'**{c}** ({len(selected)}개)')
             if not selected: st.caption('등록된 옵션 없음'); continue
             df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages)
-            st.dataframe(_sales_style(df,selected,colors,managed),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65)})
+            st.dataframe(_sales_style(df,selected,colors,managed,force_zero=force_zero),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65)})
     changes=[]
     for r in rows:
         k=market_sales.option_identity(r); calc=by_key[k]; status=calc['status']
         extra=prices[k]-calc['base'] if k in prices and status not in ('설정 확인 필요','판매 제한') else r['price']
-        stock=0 if status=='판매 제한' else r['stock'] if status=='설정 확인 필요' else stocks.get(k,r['stock'])
+        stock=0 if force_zero or status=='판매 제한' else r['stock'] if status=='설정 확인 필요' else stocks.get(k,r['stock'])
         if extra!=r['price'] or stock!=r['stock']:
             changes.append({'카테고리':r['category'],'옵션명':r['label'],'기존 추가금액':r['price'],'변경 추가금액':extra,'현재 재고':r['stock'],'변경 재고':stock})
     if not changes: st.caption('변경할 가격 또는 재고가 없습니다.'); return
     if any(r['status']=='설정 확인 필요' for r in results):
-        st.warning('설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격과 재고 그대로 다운로드합니다.')
-    fingerprint=hashlib.sha256(json.dumps([token,changes],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+        st.warning('설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격을 유지하고 재고는 0으로 다운로드합니다.' if force_zero else '설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격과 재고 그대로 다운로드합니다.')
+    fingerprint=hashlib.sha256(json.dumps([token,force_zero,changes],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
     if st.checkbox('가격·재고 변경사항과 실제 재고를 확인했습니다.',key='market_combined_confirm_'+fingerprint):
         wb=load_workbook(io.BytesIO(data))
         try:
-            market_sales.export_price_stock(wb.active,header,rows,results,prices,stocks)
+            market_sales.export_price_stock(wb.active,header,rows,results,prices,stocks,force_zero=force_zero)
             out=io.BytesIO(); wb.save(out)
             st.download_button('⬇️ 가격·재고 통합 수정양식 다운로드',out.getvalue(),'천원의장보기_가격재고수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_combined_dl_'+fingerprint,use_container_width=True)
         except ValueError as e: st.warning(str(e))
@@ -916,6 +932,7 @@ def render_stock(cfg,a):
     if not cfg['categories']:
         st.info('상품목록 관리에서 카테고리 상품번호를 먼저 저장하세요.'); return
     if st.session_state.pop('market_manual_reset_upload',False):
+        st.session_state.pop('market_manual_force_zero_source',None)
         st.session_state.pop('market_stock_xlsx',None)
     mode=st.radio('입력 방식',['수동','자동'],horizontal=True,key='market_stock_input_mode')
     if mode=='수동':
