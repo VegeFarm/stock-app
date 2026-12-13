@@ -1032,13 +1032,14 @@ def sidebar_backup_folder():
             return
 
         for i, fp in enumerate(backups[:60]):
-            cols = st.columns([6, 2, 2])
-            cols[0].write(fp.name)
+            # 파일명과 버튼을 다른 줄에 배치해 좁은 사이드바에서도 글자가 보이도록 함.
+            st.write(fp.name)
+            cols = st.columns(2)
 
             try:
                 b = fp.read_bytes()
-                cols[1].download_button(
-                    "다운",
+                cols[0].download_button(
+                    "다운로드",
                     data=b,
                     file_name=fp.name,
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1046,9 +1047,9 @@ def sidebar_backup_folder():
                     use_container_width=True,
                 )
             except Exception:
-                cols[1].write("")
+                cols[0].caption("다운로드 불가")
 
-            if cols[2].button("삭제", key=f"rm_bk_{i}_{fp.name}", use_container_width=True):
+            if cols[1].button("삭제", key=f"rm_bk_{i}_{fp.name}", use_container_width=True):
                 try:
                     fp.unlink()
                     st.success(f"삭제 완료: {fp.name}")
@@ -3970,7 +3971,7 @@ def render_product_totals_page():
             col2.download_button(
                 "규칙 백업",
                 data=rules_to_save.encode("utf-8"),
-                file_name="rules.txt",
+                file_name="제품별 합계 표현 규칙.txt",
                 mime="text/plain",
             )
 
@@ -4022,7 +4023,7 @@ def render_product_totals_page():
                     st.success("규칙 저장 완료!")
                 except Exception as exc:
                     st.error(f"저장 실패: {exc}")
-            sale_c2.download_button("규칙 백업", data=rules_to_save.encode("utf-8"), file_name="rules.txt", mime="text/plain", key="sale_rules_backup")
+            sale_c2.download_button("규칙 백업", data=rules_to_save.encode("utf-8"), file_name="판매 단위 환산 규칙.txt", mime="text/plain", key="sale_rules_backup")
 
     summaries = (st.session_state.get("excel_summary_df"), st.session_state.get("market_summary"))
     if not any(df is not None and not df.empty for df in summaries):
