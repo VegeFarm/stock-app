@@ -104,8 +104,11 @@ def export_excel(ws,header,rows,edit_plan):
         if idx!=n: ws.delete_rows(idx)
 
 
-def push_structure(plan):
-    return market.relay_call('/naver/market/options/structure', {k:plan[k] for k in ('product','expected','desired')})
+def push_structure(plan,dry_run=False):
+    body={k:plan[k] for k in ('product','expected','desired')}
+    if 'base' in plan: body['base']=plan['base']
+    body['dry_run']=dry_run
+    return market.relay_call('/naver/market/options/structure-v2',body)
 
 
 def editor_edits(original, state):

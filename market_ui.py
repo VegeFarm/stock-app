@@ -534,22 +534,53 @@ def _catalog_batch_download(cfg,matcher,data,operation,entries):
     st.download_button(label,payload,filename,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_catalog_batch_dl_'+operation,disabled=not (payload and confirmed),use_container_width=True)
 
 
-def _catalog_auto_batch_commit(cfg,matcher,operation,entries):
+def _catalog_auto_batch_commit(cfg,matcher,operation,entries,preview):
     try:
         latest=market.load_config()
         if market.catalog_state(latest)!=market.catalog_state(cfg): raise ValueError('저장된 상품목록이 변경되었습니다. 다시 선택하세요.')
-        live=catalog_edit.apply_auto_batch(latest,operation,entries,matcher)
+        live=catalog_edit.apply_auto_batch(latest,operation,entries,matcher,preview)
         latest_after=market.load_config()
         if market.catalog_state(latest_after)!=market.catalog_state(latest):
             raise ValueError('네이버 적용 후 저장된 상품목록이 변경되었습니다. 최신 옵션을 불러와 저장하세요.')
         new=market._commit_catalog(latest_after,live,'상품목록 관리(자동 일괄 '+operation+')',matcher)
-        for k in ('market_catalog_add_live','market_stock_file_bytes','market_price_result','market_catalog_batch_state'):
+        for k in ('market_catalog_add_live','market_stock_file_bytes','market_price_result','market_catalog_batch_state','market_catalog_auto_preview_add','market_catalog_auto_preview_delete','market_catalog_auto_preview_move'):
             st.session_state.pop(k,None)
         st.session_state['market_manual_reset_upload']=True
         st.session_state['market_catalog_feedback']='네이버 옵션 변경 및 재조회 확인 완료'
         _save(new,catalog=True,notice=True)
     except Exception as e:
         st.error(f'적용 또는 재조회 실패: {e}. 일부 카테고리만 적용되었을 수 있습니다. 네이버 실제 반영 여부를 먼저 확인하세요. 자동 재시도하지 않습니다.')
+
+
+def _catalog_auto_controls(cfg,matcher,code,entries,revision):
+    import os
+    configured=bool(os.environ.get('RELAY_BASE_URL','').strip() and os.environ.get('RELAY_SHARED_TOKEN','').strip())
+    if not configured: st.info('네이버 API 중계 연결 필요'); return
+    st.caption('기존 옵션 재고 유지 · 신규 옵션 0개 · 삭제/이동 대상만 0개 필요 · 여러 카테고리 순차 반영')
+    st.warning('번호 재정렬 시 네이버가 옵션번호를 변경할 수 있습니다. 진행 중 주문을 확인하고 주문이 적은 시간에 작업하세요. 조회와 수정 사이 주문 발생을 완전히 차단할 수 없습니다.')
+    fingerprint=_catalog_edit_fingerprint(b'',code,entries,revision)
+    key='market_catalog_auto_preview_'+code
+    if st.button('네이버 최신 정보로 변경사항 미리보기',disabled=not entries,key='market_batch_preview_'+code,use_container_width=True):
+        st.session_state.pop(key,None)
+        try:
+            plans=catalog_edit.prepare_auto_batch(cfg,code,entries,matcher)
+            st.session_state[key]={'fingerprint':fingerprint,'plans':plans}
+        except Exception as e: st.error(str(e))
+    preview=st.session_state.get(key)
+    if not preview or preview['fingerprint']!=fingerprint: return
+    plans=preview['plans']; cats={v:k for k,v in cfg['categories'].items()}
+    display=[]
+    for p,plan in plans.items():
+        old={r['id']:r for r in plan['expected']}; kept={r['id'] for r in plan['desired'] if r['id'] is not None}
+        for r in plan['desired']:
+            prev=old.get(r['id']); display.append({'카테고리':cats[p],'변경 전':prev['label'] if prev else '신규','변경 후':r['label'],'기존 재고':prev['stock'] if prev else 0,'반영 재고':r['stock'],'옵션가':r['price']})
+        for i,r in old.items():
+            if i not in kept: display.append({'카테고리':cats[p],'변경 전':r['label'],'변경 후':'삭제','기존 재고':r['stock'],'반영 재고':0,'옵션가':r['price']})
+    st.dataframe(pd.DataFrame(display),hide_index=True,use_container_width=True)
+    confirmed=st.checkbox('변경 내용과 진행 중 주문을 확인했으며 실제 네이버에 반영합니다.',key='market_batch_auto_confirm_'+_catalog_edit_fingerprint(b'',fingerprint,plans))
+    if st.button('네이버에 일괄 반영',disabled=not confirmed,key='market_batch_auto_apply_'+fingerprint,use_container_width=True):
+        st.session_state.pop(key,None)
+        _catalog_auto_batch_commit(cfg,matcher,code,entries,plans)
 
 
 def _render_catalog_add(cfg,matcher):
@@ -577,9 +608,10 @@ def _render_catalog_add(cfg,matcher):
                     with cols[j]:
                         if field=='cat': st.selectbox('카테고리',available,key=key,label_visibility='collapsed',on_change=_store_widget,args=args)
                         elif field=='name': st.text_input('상품명',key=key,placeholder='예: 셀러리악 1통',label_visibility='collapsed',on_change=_store_widget,args=args)
+                        elif mode=='자동': st.write('0')
                         else: st.number_input('재고 설정',min_value=0,max_value=99999999,step=1,key=key,label_visibility='collapsed',on_change=_store_widget,args=args)
                 cols[3].button('✕',key=f"market_batch_remove_{state['revision']}_{i}",on_click=_drop_add_row,args=(state,i),help='입력 행 삭제')
-                if str(r['name']).strip(): entries.append((r['cat'],r['name'],r['stock']))
+                if str(r['name']).strip(): entries.append((r['cat'],r['name'],0 if mode=='자동' else r['stock']))
             st.button('＋ 상품 입력 행 추가',key='market_batch_add_row',on_click=_new_add_row,args=(state,available))
             st.caption(f'추가 예정 상품: {len(entries)}개 · 신규 옵션 추가금액은 0원입니다. 등록 전 판매가를 확인하세요.')
         else:
@@ -601,14 +633,7 @@ def _render_catalog_add(cfg,matcher):
         st.markdown('---')
         if mode=='수동': _catalog_batch_download(cfg,matcher,data,code,entries)
         else:
-            import os
-            configured=bool(os.environ.get('RELAY_BASE_URL','').strip() and os.environ.get('RELAY_SHARED_TOKEN','').strip())
-            if not configured: st.info('네이버 API 미연결 — 연결 및 구조 변경 허용 후 사용 가능합니다.')
-            else: st.caption('변경 대상 카테고리 전체 옵션 재고 0 및 구조 수정 API 허용이 필요합니다. 여러 카테고리는 순차 반영됩니다.')
-            fingerprint=_catalog_edit_fingerprint(b'',code,entries,state['revision'])
-            confirmed=st.checkbox('실제 네이버 변경 내용을 확인했습니다.',key='market_batch_auto_confirm_'+fingerprint) if configured and entries else False
-            if st.button('네이버 '+operation,disabled=not (configured and entries and confirmed),key='market_batch_auto_apply_'+fingerprint,use_container_width=True):
-                _catalog_auto_batch_commit(cfg,matcher,code,entries)
+            _catalog_auto_controls(cfg,matcher,code,entries,state['revision'])
 
 
 def _render_catalog_move(cfg,matcher):
@@ -617,7 +642,8 @@ def _render_catalog_move(cfg,matcher):
         if len(available)<2 or not cfg['options']:
             st.caption('두 개 이상의 카테고리와 저장된 상품목록이 필요합니다.'); return
         state=_catalog_edit_state(cfg)
-        data=_catalog_source_note(_catalog_edit_source(cfg))
+        mode=st.radio('처리 방식',['수동','자동'],horizontal=True,key='market_catalog_move_mode')
+        data=_catalog_source_note(_catalog_edit_source(cfg)) if mode=='수동' else None
         current=state['filters'].get('move',available[0]); current=current if current in available else available[0]
         ck=_catalog_widget(state,'filter','move',current)
         cat=st.selectbox('현재 카테고리 선택',available,key=ck,on_change=_store_widget,args=(ck,state['filters'],'move'))
@@ -645,7 +671,8 @@ def _render_catalog_move(cfg,matcher):
         for r,target,token in chosen:
             left,right=st.columns([5,1]); left.write(f"{market.option_text(r['label'])} · {r['category']} → {target}")
             right.button('취소',key='market_batch_move_cancel_'+token,on_click=_cancel_move,args=(state,token))
-        _catalog_batch_download(cfg,matcher,data,'move',entries)
+        if mode=='수동': _catalog_batch_download(cfg,matcher,data,'move',entries)
+        else: _catalog_auto_controls(cfg,matcher,'move',entries,state['revision'])
 
 
 def render_pricing(cfg,a):
@@ -1167,9 +1194,7 @@ def render_stock(cfg,a):
     fingerprint=hashlib.sha256(json.dumps(plan,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
     checked=st.checkbox('변경사항과 실제 재고를 확인했습니다.',key='market_sales_confirm_'+fingerprint)
     if plan['structural']:
-        st.caption('옵션 구성 수정은 새 중계서버의 구조 변경 기능을 활성화한 경우에만 가능합니다. 전체 상품 수정 API 특성상 선택한 카테고리의 모든 옵션 재고를 0으로 적용한 뒤 다시 불러와야 합니다.')
-        if any(r['stock'] for r in plan['expected']):
-            st.warning('선택 카테고리에 판매 중인 재고가 있습니다. 먼저 전체 옵션의 재고를 0으로 수정한 후 다시 불러오세요.'); return
+        st.caption('옵션 구성 수정은 새 중계서버의 구조 변경 기능을 활성화한 경우에만 가능합니다. 삭제 또는 이름이 실질적으로 변경되는 옵션만 재고 0이 필요합니다. 다른 옵션의 재고는 유지합니다.')
     if st.button('변경사항 적용',disabled=not checked,key='market_sales_apply_'+fingerprint):
         try:
             if plan['structural']:

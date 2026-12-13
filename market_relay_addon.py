@@ -8,8 +8,9 @@ from hmac import compare_digest
 import requests
 import os
 from copy import deepcopy
+import re
 
-API='https://api.commerce.naver.com/external'
+API=os.environ.get('NAVER_COMMERCE_BASE_URL','https://api.commerce.naver.com/external').rstrip('/')
 
 
 def install_market_routes(app, token_provider, shared_token):
@@ -60,7 +61,7 @@ def install_market_routes(app, token_provider, shared_token):
         for o in info.get('optionCombinations') or []:
             label=o.get('optionName1')
             if not label or not isinstance(o.get('stockQuantity'),int): raise HTTPException(422,'Malformed option')
-            rows.append({'product':p,'origin':number(oid),'id':number(o.get('id')),'label':label,'stock':o['stockQuantity'],'price':o.get('price',0),'enabled':o.get('usable',True) is True})
+            rows.append({'product':p,'origin':number(oid),'id':number(o.get('id')),'label':label,'stock':o['stockQuantity'],'price':o.get('price',0),'enabled':o.get('usable',True) is True,'base':origin.get('salePrice')})
         if not rows: raise HTTPException(422,'No combination options')
         return (rows,data) if full else rows
     @app.post('/naver/market/options/read')
@@ -101,13 +102,15 @@ def install_market_routes(app, token_provider, shared_token):
                     raise HTTPException(e.status_code, f'Completed channel products: {completed}; current result uncertain: {p}; {e.detail}')
             return {'ok':True,'sent':len(changes),'completed':completed}
 
-    @app.post('/naver/market/options/structure')
+    @app.post('/naver/market/options/structure-v2')
     def market_options_structure(body:dict, authorization:str=Header(default='')):
         auth(authorization)
         # Full-product PUT is opt-in until the seller verifies a test product.
         if os.environ.get('MARKET_ENABLE_STRUCTURE_EDIT','').strip()!='1':
             raise HTTPException(403,'Full option editing is disabled. Test a non-live product before enabling.')
         p=number(body.get('product'))
+        dry_run=body.get('dry_run',False)
+        if type(dry_run) is not bool: raise HTTPException(400,'Invalid dry_run')
         expected,desired=body.get('expected'),body.get('desired')
         if not isinstance(expected,list) or not isinstance(desired,list) or not 1<=len(expected)<=500 or not 1<=len(desired)<=500:
             raise HTTPException(400,'Invalid full option list')
@@ -123,17 +126,16 @@ def install_market_routes(app, token_provider, shared_token):
         old={r['id']:r for r in expected}; kept={r['id']:r for r in desired if r['id'] is not None}
         if len(old)!=len(expected) or len(kept)!=sum(r['id'] is not None for r in desired) or not set(kept)<=set(old) or len({r['label'].strip() for r in desired})!=len(desired):
             raise HTTPException(400,'Duplicate or foreign option')
+        def unnumber(label): return re.sub(r'^\s*\d+\s*[.)]\s*','',label).strip()
         for i,r in old.items():
             n=kept.get(i)
-            if n is None or n['label']!=r['label']:
-                if r['stock']!=0: raise HTTPException(409,'Set affected option stock to zero first')
+            if n is None or unnumber(n['label'])!=unnumber(r['label']):
+                if r['stock']!=0: raise HTTPException(409,'Set deleted or substantively renamed option stock to zero first')
             if n and any(n[k]!=r[k] for k in ('stock','price','enabled')): raise HTTPException(400,'Stock/price/usable edits must not be mixed with structural edits')
         for r in desired:
             if r['id'] is None and (r['stock']!=0 or r['label'] in {o['label'] for o in expected}):
                 raise HTTPException(400,'New options must have zero stock and a new name')
         if expected==desired: raise HTTPException(400,'No structural changes')
-        if any(r['stock'] for r in expected):
-            raise HTTPException(409,'Full option edit requires zero stock for every option of the selected product. Set stock to zero and refresh first.')
         with lock:
             rows,data=read_one(p,full=True)
             current=[clean(r,False) for r in rows]
@@ -141,6 +143,9 @@ def install_market_routes(app, token_provider, shared_token):
             origin=data.get('originProduct'); channel=data.get('smartstoreChannelProduct')
             if not isinstance(origin,dict) or not isinstance(channel,dict) or not origin.get('detailAttribute'):
                 raise HTTPException(422,'Full product detail not available')
+            base=origin.get('salePrice')
+            if type(base) is not int or base<=0: raise HTTPException(422,'Invalid base sale price')
+            if body.get('base') is not None and body['base']!=base: raise HTTPException(409,'Base price changed; refresh')
             # Keep all returned product fields. No partial request to a full PUT.
             payload={'originProduct':deepcopy(origin),'smartstoreChannelProduct':deepcopy(channel)}
             if data.get('windowChannelProduct'):
@@ -164,14 +169,31 @@ def install_market_routes(app, token_provider, shared_token):
                     o=deepcopy(originals[r['id']]); o['optionName1']=r['label']
                 options.append(o)
             info['optionCombinations']=options
-            # SmartEditor / SmartDataOne detail may require omission, not resubmission.
-            # Require operator confirmation of the full-product compatibility before opt-in.
-            if os.environ.get('MARKET_KEEP_DETAIL_BY_OMISSION','').strip()=='1':
-                payload['originProduct'].pop('detailContent',None)
+            # Naver documents omission of detailContent as preserving the existing editor content.
+            payload['originProduct'].pop('detailContent',None)
+            if dry_run: return {'ok':True,'dry_run':True,'base':base}
             api('PUT',f'/v2/products/channel-products/{p}',payload)
-            # No retry/rollback on uncertain response. Verify actual option composition.
-            after=read_one(p)
+            # Never retry or overwrite a potentially newer stock quantity.
+            after,after_data=read_one(p,full=True)
             signature=lambda rs: sorted((r['label'],r['stock'],r['price'],r['enabled']) for r in rs)
-            if signature(after)!=signature(desired):
-                raise HTTPException(409,'Write sent, but resulting option list differs. Inspect seller center before retry.')
+            by_label={r['label']:r for r in after}
+            if signature(after)!=signature(desired) or any(r['id'] is not None and by_label.get(r['label'],{}).get('id')!=r['id'] for r in desired):
+                raise HTTPException(409,'Write sent, but option list, IDs or stock differ. Inspect seller center before retry.')
+            after_origin=after_data.get('originProduct') or {}
+            after_channel=after_data.get('smartstoreChannelProduct') or {}
+            for key in ('name','salePrice','images','deliveryInfo','detailContent','leafCategoryId'):
+                if key in origin and origin[key]!=after_origin.get(key):
+                    raise HTTPException(409,'Write sent, but product field changed: '+key+'; inspect seller center')
+            for key in ('channelProductName','storeKeepExclusiveProduct','naverShoppingRegistration','channelProductDisplayStatusType'):
+                if key in channel and channel[key]!=after_channel.get(key):
+                    raise HTTPException(409,'Write sent, but channel field changed: '+key+'; inspect seller center')
             return {'ok':True,'options':after}
+
+    @app.post('/naver/market/options/structure')
+    def market_options_structure_legacy(body:dict, authorization:str=Header(default='')):
+        auth(authorization)
+        # Old clients retain the old conservative all-zero constraint.
+        if any(r.get('stock') for r in body.get('expected',[]) if isinstance(r,dict)):
+            raise HTTPException(409,'Legacy editor requires all option stock zero; update Render first')
+        return market_options_structure(body,authorization)
+

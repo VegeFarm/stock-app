@@ -378,41 +378,47 @@ def export_batch(data,cfg,operation,entries,matcher):
     finally: wb.close()
 
 
-def apply_auto_batch(cfg,operation,entries,matcher):
-    """Preflight every affected parent, then execute sequentially. No blind retry.
-    Existing server requires ALL current options in each edited parent to be zero.
-    New stock is applied only after every structural edit has been verified.
-    """
-    if not os.environ.get('RELAY_BASE_URL','').strip() or not os.environ.get('RELAY_SHARED_TOKEN','').strip():
-        raise ValueError('네이버 API 중계 연결이 설정되지 않았습니다.')
-    if operation not in ('add','delete'): raise ValueError('자동 카테고리 이동은 지원하지 않습니다.')
+def prepare_auto_batch(cfg,operation,entries,matcher):
+    """Read-only preview with exact stock, price and ID snapshots."""
+    if operation not in ('add','delete','move'): raise ValueError('지원하지 않는 작업입니다.')
     live=market.fetch_live_options(cfg)
-    plans,_=batch_plan(live,cfg,operation,entries,matcher)
+    bases={}
+    for r in live:
+        base=ms.integer(r.get('base'),'카테고리 기본 판매가',1)
+        if r['product'] in bases and bases[r['product']]!=base: raise ValueError('기본 판매가 불일치')
+        bases[r['product']]=base
+    if operation=='add' and any(ms.integer(e[2],'신규 재고')!=0 for e in entries):
+        raise ValueError('자동 추가는 신규 재고 0개로 등록합니다. 기존 입력 재고를 0으로 변경하세요.')
+    plans,selected=batch_plan(live,cfg,operation,entries,matcher,bases)
+    for r in live:
+        if market.option_key(r) in selected and r['stock']!=0:
+            raise ValueError(f"{r['label']}: 삭제/이동할 옵션만 재고를 0으로 설정한 뒤 다시 조회하세요. 다른 옵션은 변경할 필요 없습니다.")
     for p,plan in plans.items():
-        if any(r['stock'] for r in plan['expected']):
-            raise ValueError('기존 API 안전조건: 변경 대상 카테고리 전체 옵션 재고를 먼저 0으로 설정하세요.')
-        existing={r['label'] for r in plan['expected']}
-        if any(r['id'] is None and r['label'] in existing for r in plan['desired']):
-            raise ValueError('신규 옵션명이 기존 옵션명과 충돌합니다.')
-    pending_stock={}
+        plan['base']=bases[p]
+        check=ms.push_structure(plan,dry_run=True)
+        if check.get('dry_run') is not True: raise ValueError('미리보기 전용 중계 응답 확인 실패')
+    return plans
+
+
+def apply_auto_batch(cfg,operation,entries,matcher,preview):
+    """Revalidate confirmed preview before writes; never automatically retry."""
+    plans=prepare_auto_batch(cfg,operation,entries,matcher)
+    if plans!=preview: raise ValueError('미리보기 이후 옵션/재고/가격 변경됨. 다시 미리보기를 실행하세요.')
     def verify(current,p,desired):
         actual=ms.snapshot([r for r in current if r['product']==p]); by_label={r['label']:r for r in actual}
         if len(actual)!=len(desired) or len(by_label)!=len(actual): raise ValueError('구성 변경 후 옵션 수 불일치')
         for r in desired:
             found=by_label.get(r['label'])
             if not found or any(found[k]!=r[k] for k in ('price','enabled','stock')) or (r['id'] is not None and found['id']!=r['id']):
-                raise ValueError('옵션 구성/고유번호 재조회 불일치')
-        return by_label
+                raise ValueError('옵션 구성/고유번호/재고 재조회 불일치')
+    completed=[]
     for p,plan in plans.items():
-        desired=[{**r,'stock':0} if r['id'] is None else dict(r) for r in plan['desired']]
-        ms.push_structure({**plan,'desired':desired})
-        live=market.fetch_live_options(cfg)
-        found=verify(live,p,desired)
-        for r in plan['desired']:
-            if r['id'] is None and r['stock']:
-                pending_stock[(p,found[r['label']]['id'])]=r['stock']
-    if pending_stock:
-        market.push_live_options(live,absolute=pending_stock)
-        live=market.fetch_live_options(cfg)
+        try:
+            result=ms.push_structure(plan)
+            verify(result['options'],p,plan['desired'])
+            completed.append(p)
+        except Exception as e:
+            raise RuntimeError(f'완료 상품번호 {completed}, 현재 상품번호 {p} 반영 여부 확인 필요: {e}') from e
+    live=market.fetch_live_options(cfg)
     for p,plan in plans.items(): verify(live,p,plan['desired'])
     return live

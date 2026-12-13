@@ -336,7 +336,13 @@ def relay_call(path, body):
     if not url or not token: raise RuntimeError('기존 RELAY_BASE_URL / RELAY_SHARED_TOKEN 설정 필요')
     r=requests.post(url+path,json=body,headers={'Authorization':f'Bearer {token}'},timeout=60)
     if r.status_code==404: raise RuntimeError('맥미니 중계서버에 market_relay_addon.py의 옵션 경로를 추가해야 합니다.')
-    if not r.ok: raise RuntimeError(f'장보기 중계 호출 실패: HTTP {r.status_code} (실제 반영 여부 확인 후 재시도)')
+    if not r.ok:
+        detail=''
+        try:
+            value=r.json().get('detail')
+            if isinstance(value,str): detail=' / '+value[:500]
+        except (ValueError,AttributeError): pass
+        raise RuntimeError(f'장보기 중계 호출 실패: HTTP {r.status_code}{detail} (실제 반영 여부 확인 후 재시도)')
     data=r.json()
     if not isinstance(data,dict) or data.get('ok') is not True: raise RuntimeError('장보기 중계 응답 오류. 실제 재고 확인 필요')
     return data
