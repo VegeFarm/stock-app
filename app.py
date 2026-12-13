@@ -1433,7 +1433,7 @@ def decide_group_delivery(deliv_set: set) -> str:
 
 # -------------------- PDF 1) 제품별 개수 --------------------
 @measured("build_summary_pdf")
-def build_summary_pdf(summary_df: pd.DataFrame) -> bytes:
+def build_summary_pdf(summary_df: pd.DataFrame, title: str = "제품별 개수") -> bytes:
     buf = io.BytesIO()
 
     font_name = "Helvetica"
@@ -1463,7 +1463,7 @@ def build_summary_pdf(summary_df: pd.DataFrame) -> bytes:
     )
 
     elems = []
-    elems.append(Paragraph("▣ 제품별 개수", title_style))
+    elems.append(Paragraph(f"▣ {title}", title_style))
     elems.append(Spacer(1, 4))
 
     data = [["제품명", "구분", "수량"]]

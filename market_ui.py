@@ -129,7 +129,7 @@ def render_outputs(a):
         bad=st.session_state.get('market_order_issues')
         if bad is not None:
             st.dataframe(bad.head(300),use_container_width=True)
-    st.download_button('⬇️ 제품별 개수 PDF 다운로드',a['build_summary_pdf'](summary),'천원의장보기_제품별개수.pdf','application/pdf',use_container_width=True)
+    st.download_button('⬇️ 제품별 개수 PDF 다운로드',a['build_summary_pdf'](summary, title='제품별 개수 (천원의 장보기)'),'천원의장보기_제품별개수.pdf','application/pdf',use_container_width=True)
 
     st.markdown('---')
     st.subheader('🏷️ 스티커용지 PDF')
@@ -165,9 +165,13 @@ def render_outputs(a):
             excluded_count+=qty
         else:
             stickers.extend([name+(spec if spec not in ('','-','nan','None') else '')]*qty)
-    st.caption(f"총 {len(stickers)}개 · 페이지당 65칸 · 글자 {a['STICKER_FONT_SIZE']}pt · 용지 21×29.5cm · 여백 L/R0.4 T1.1 B1.0cm · 라벨 3.82×2.11cm · 가로간격 0.3cm(자동보정) (제외 {excluded_count}개)")
+    # 구분용 스티커는 정렬/제외/집계가 끝난 뒤 첫 칸에만 추가합니다.
+    print_stickers = ['천원의장보기'] + sorted(stickers) if stickers else []
+    sticker_count_text = (f'총 {len(print_stickers)}개 (상품 {len(stickers)}개 + 구분용 1개)'
+                          if print_stickers else '총 0개')
+    st.caption(f"{sticker_count_text} · 페이지당 65칸 · 글자 {a['STICKER_FONT_SIZE']}pt · 용지 21×29.5cm · 여백 L/R0.4 T1.1 B1.0cm · 라벨 3.82×2.11cm · 가로간격 0.3cm(자동보정) (제외 {excluded_count}개)")
     if stickers:
-        st.download_button('⬇️ 스티커용지 PDF 다운로드',a['build_sticker_pdf'](sorted(stickers)),'천원의장보기_스티커용지.pdf','application/pdf',use_container_width=True)
+        st.download_button('⬇️ 스티커용지 PDF 다운로드',a['build_sticker_pdf'](print_stickers),'천원의장보기_스티커용지.pdf','application/pdf',use_container_width=True)
     else:
         st.info('출력할 스티커가 없습니다.')
 
