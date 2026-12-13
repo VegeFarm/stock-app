@@ -560,18 +560,17 @@ def render_pricing(cfg,a):
             method=st.selectbox('가격책정 방식',list(methods),index=list(methods).index(old['method']),format_func=lambda k:methods[k],key=key+'_method')
             if method=='proportional':
                 amount=int(q) if q is not None else None
-                st.text_input('예외 설정값',value=str(amount) if amount is not None else '—',disabled=True,key=key+'_automatic_amount')
                 st.caption('기본 규칙은 상품목록의 판매 규격을 자동으로 사용합니다.')
             else:
                 # Do not carry a number from a different pricing method into a new exception.
                 initial=max(1,mp.integer_display(old['amount'])) if method==old['method'] else None
-                amount=st.number_input('예외 설정값 (나눌 수 N / 고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
+                amount=st.number_input('예외 설정값 (나눌 수 N)' if method=='ratio' else '예외 설정값 (고정 판매가 원)',min_value=1,value=initial,step=1,format='%d',key=key+'_amount_'+method)
                 if method=='fixed': st.caption('기준 일반상품이 없어도 입력한 가격을 그대로 적용합니다. 배송비 가산·반올림 없이 최소 판매가 및 옵션가 한도만 검사합니다.')
                 if method==old['method'] and mp.dec(old['amount'])!=int(mp.dec(old['amount'])):
                     st.caption('기존 소수 설정은 저장 시 화면의 정수 값으로 변경됩니다.')
             ref=''
             if method=='ratio':
-                ref=st.text_input('기준 일반상품번호 (선택)',value=old.get('reference_product',''),key=key+'_reference',help='일반상품 판매 단위가 섞여 있으면 기준 상품번호를 지정하세요.').strip()
+                ref=st.text_input('기준 일반상품번호 (선택)',value=old.get('reference_product',''),key=key+'_reference',help='공란이면 기본 규칙과 동일하게 최소 판매 규격 상품을 자동 선정합니다. 특정 일반상품을 기준으로 삼을 때만 번호를 입력하세요.').strip()
             if st.button('💾 상품별 규칙 저장',use_container_width=True,disabled=bool(spec_error) or amount is None or q is None,key=key+'_save'):
                 rule={**old,'unit':u,'qty':int(q),'method':method,'amount':amount,'reference_product':ref}
                 cfg['pricing']=mp.validate({**conf,'rules':[r for r in conf['rules'] if r['name']!=old['name']]+[rule]}); _save(cfg)
@@ -697,15 +696,14 @@ def _show_price_group_frame(groups):
     st.dataframe(styled,hide_index=True,use_container_width=True,column_config=config)
 
 
-def _price_calculation(cfg,a,rows,source,matcher,price_inputs):
+def _price_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=False):
     import hashlib
     import market_pricing as mp
     conf=mp.validate(cfg.get('pricing',{}))
     rule_text=a['load_rules_text']()
     expression,sale,conversion_errors=a['read_total_unit_rules'](rule_text)
-    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'price-stock-v3'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+    token=hashlib.sha256(json.dumps([source,conf,a['load_mapping_rules'](),cfg['categories'],cfg['options'],rule_text,'price-stock-v4'],ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
     cached=st.session_state.get('market_price_result')
-    recalc=st.button('가격 재계산',use_container_width=True,key='market_price_calculate')
     if recalc or not cached or cached[0]!=token:
         normal,parents=price_inputs
         results=mp.calculate(rows,normal,parents,conf,matcher,catalog=cfg['options'],expression=expression,sale=sale,conversion_errors=conversion_errors)
@@ -816,7 +814,7 @@ def _sync_sales_catalog(cfg,rows,matcher,source):
     return False
 
 
-def _sales_frame(selected,matcher,prices=None,results=None,stocks=None):
+def _sales_frame(selected,matcher,prices=None,results=None,stocks=None,shortages=None):
     mapped=market.catalog_items({'options':selected},matcher)
     records=[]
     for r in mapped:
@@ -824,7 +822,10 @@ def _sales_frame(selected,matcher,prices=None,results=None,stocks=None):
         target=(prices or {}).get(key)
         status=calc.get('status','')
         extra=target-calc['base'] if target is not None and status not in ('설정 확인 필요','판매 제한') else r['price']
-        records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':0 if status=='판매 제한' else (stocks or {}).get(key,r['stock']),**({'상태':status if status in ('설정 확인 필요','판매 제한','상한선 적용') else ''} if results is not None else {})})
+        display_status=status
+        if status in ('정상','상한선 적용') and key in (shortages or set()):
+            display_status='기준 재고 부족'
+        records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':0 if status=='판매 제한' else (stocks or {}).get(key,r['stock']),**({'상태':display_status if display_status in ('설정 확인 필요','판매 제한','상한선 적용','기준 재고 부족') else ''} if results is not None else {})})
     return pd.DataFrame(records)
 
 
@@ -834,7 +835,7 @@ def _sales_style(df,selected,colors,managed):
         color=colors.get(key,'')
         return [
             'color: #16A34A; font-weight: bold' if c=='옵션명' and managed.get(key,False) else
-            'color: #DC2626; font-weight: bold' if c=='변경 재고' and r.get('상태')=='판매 제한' else
+            'color: #DC2626; font-weight: bold' if c=='변경 재고' and r.get('상태') in ('판매 제한','기준 재고 부족') else
             'color: '+color if c=='추가금액' and color else ''
             for c in df.columns]
     return df.style.apply(style_row,axis=1)
@@ -851,7 +852,12 @@ def render_manual_stock(cfg,a):
     if not data: return
     source=hashlib.sha256(data).hexdigest()[:20]
     st.caption('현재 엑셀을 유지합니다. 다른 설정 화면에서 저장하고 돌아와도 재업로드할 필요가 없습니다.')
-    if st.button('불러온 엑셀 초기화',key='market_manual_clear'):
+    c_clear,c_recalc=st.columns([1,1],gap='small')
+    with c_clear:
+        clear=st.button('불러온 엑셀 초기화',use_container_width=True,key='market_manual_clear')
+    with c_recalc:
+        recalc=st.button('가격 재계산',use_container_width=True,key='market_price_calculate')
+    if clear:
         st.session_state.pop('market_stock_file_bytes',None)
         st.session_state.pop('market_price_result',None)
         st.session_state['market_manual_reset_upload']=True
@@ -859,7 +865,7 @@ def render_manual_stock(cfg,a):
     rows,header,price_inputs=_read_manual_upload(data,cfg)
     matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
     if not _sync_sales_catalog(cfg,rows,matcher,source): return
-    results,prices,colors,token=_price_calculation(cfg,a,rows,source,matcher,price_inputs)
+    results,prices,colors,token=_price_calculation(cfg,a,rows,source,matcher,price_inputs,recalc=recalc)
     by_key={market_sales.option_identity(r):r for r in results}
     normal,_=price_inputs
     _show_reference_options(results,normal)
@@ -867,13 +873,13 @@ def render_manual_stock(cfg,a):
     except ValueError as e:
         bulk_products=None; st.warning(str(e))
     if normal and all(r.get('stock') is None for r in normal):
-        st.warning('일반상품 재고수량을 확인할 수 없어 자동 재고 100 설정을 건너뜁니다.')
+        st.warning('일반상품 재고수량을 확인할 수 없어 자동 재고 0/100 설정을 건너뜁니다.')
     # Read the saved bulk product list on every render, independent of price caching.
     managed=market_sales.bulk_membership(rows,results,normal,bulk_products,matcher)
-    stocks=market_sales.automatic_stocks(rows,results,normal,bulk_products,matcher,managed=managed)
+    stocks,shortages=market_sales.automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)
     if not rows: st.warning('등록된 옵션이 없습니다.'); return
-    st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 30 이상이면 100으로 설정합니다.')
-    st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색, 변동 없음은 기본색. 판매 제한은 빨간색 0, 설정 확인 필요는 기존 가격·재고 유지입니다.')
+    st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다.')
+    st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색, 변동 없음은 기본색. 판매 제한·기준 재고 부족은 빨간색 0, 설정 확인 필요는 기존 가격·재고 유지입니다.')
     if bulk_products is None:
         st.caption('재고일괄변경 목록을 확인할 수 없어 등록 품목 색상 표시도 건너뜁니다.')
     for c,col in zip(market.CATEGORIES,st.columns(3)):
@@ -881,8 +887,8 @@ def render_manual_stock(cfg,a):
             selected=[r for r in rows if r['category']==c]
             st.markdown(f'**{c}** ({len(selected)}개)')
             if not selected: st.caption('등록된 옵션 없음'); continue
-            df=_sales_frame(selected,matcher,prices,by_key,stocks)
-            st.dataframe(_sales_style(df,selected,colors,managed),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d'),'변경 재고':st.column_config.NumberColumn(format='%,d')})
+            df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages)
+            st.dataframe(_sales_style(df,selected,colors,managed),hide_index=True,use_container_width=True,height=min(850,38+35*len(df)),column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65)})
     changes=[]
     for r in rows:
         k=market_sales.option_identity(r); calc=by_key[k]; status=calc['status']

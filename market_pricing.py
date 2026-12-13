@@ -271,9 +271,6 @@ def select_reference(candidates, target, rule, factors=None, method='proportiona
         except ValueError: raise ValueError('일반상품 판매 규격 확인 필요: '+c['title'])
         parsed.append((c,u,n,ranged))
     units={u for _,u,_,_ in parsed}
-    if method=='ratio' and len(units)>1 and not explicit:
-        # A previously saved divisor may have been intended for a larger pack.
-        raise ValueError('판매가 비율 기준 일반상품번호를 지정하거나 기본 규칙으로 변경하세요 (일반상품 판매 단위 혼재).')
     if target is None: target=next(iter(units)) if len(units)==1 else 'g'
     choices=[]
     for c,u,n,ranged in parsed:
@@ -330,11 +327,13 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
                         row['stock_reference_id']=c['product']
                     except (ValueError,ArithmeticError,TypeError,KeyError): pass
             else:
-                # Ratio uses the selling price of the selected SKU directly, not grams.
-                factors={} if method=='ratio' else conversion_factors(display,expression,sale,conversion_errors)
-                target=None if method=='ratio' else unit
+                # Automatic ratio selection uses exactly the same comparison units
+                # as the proportional method. Explicit ratio selection needs no conversion.
+                explicit=method=='ratio' and bool(rule and rule.get('reference_product'))
+                factors={} if explicit else conversion_factors(display,expression,sale,conversion_errors)
+                target=None if explicit else unit
                 effective_qty=qty
-                if method=='proportional' and unit!='g' and unit in factors:
+                if not explicit and unit!='g' and unit in factors:
                     target='g'; effective_qty=qty*factors[unit]
                 n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule,factors,method)
                 price=dec(c['price'])

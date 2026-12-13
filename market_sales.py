@@ -214,7 +214,7 @@ def load_bulk_products():
             return products
         except FileNotFoundError: continue
         except (OSError,ValueError,TypeError) as e: errors.append(str(e))
-    if errors: raise ValueError('재고일괄변경 상품목록 읽기 실패 — 자동 재고 100 설정을 건너뜁니다.')
+    if errors: raise ValueError('재고일괄변경 상품목록 읽기 실패 — 자동 재고 0/100 설정을 건너뜁니다.')
     return []  # same as bulk stock's unconfigured default
 
 
@@ -280,8 +280,8 @@ def bulk_membership(rows,results,normal,bulk_products,matcher):
     return out
 
 
-def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
-    """Default stock changes only for this manual workbook; no API writes.
+def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=None):
+    """Return (stocks, shortages) for this manual workbook; no API writes.
 
     Threshold uses the exact pricing reference ID (or a fixed-price stock-only reference).
     Missing/invalid reference stock, unresolved settings, bulk-managed and disabled options
@@ -290,14 +290,25 @@ def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
     if managed is None: managed=bulk_membership(rows,results,normal,bulk_products,matcher)
     by_key={option_identity(r):r for r in results}
     refs={str(r['product']):r for r in normal}
-    out={}
+    out={}; shortages=set()
     for row in rows:
         key=option_identity(row); calc=by_key[key]
         status=calc['status']; stock=row['stock']
         if status=='판매 제한': stock=0
-        elif status in ('정상','상한선 적용') and row.get('enabled',True) and bulk_products is not None:
+        elif status in ('정상','상한선 적용') and row.get('enabled',True) and bulk_products is not None and not managed.get(key,False):
             ref=refs.get(str(calc.get('reference_id') or calc.get('stock_reference_id') or ''))
-            if ref is not None and ref.get('stock') is not None and ref['stock']>=30 and not managed.get(key,False):
-                stock=100
+            if ref is not None and ref.get('stock') is not None:
+                try:
+                    available=integer(ref['stock'],'기준 일반상품 재고')
+                except ValueError:
+                    available=None
+                if available is not None:
+                    stock=100 if available>30 else 0
+                    if available<=30: shortages.add(key)
         out[key]=stock
-    return out
+    return out,shortages
+
+
+def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
+    # Preserve the stock-only interface for callers that do not need display reasons.
+    return automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)[0]
