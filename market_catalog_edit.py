@@ -66,12 +66,6 @@ def save_template(data,cfg):
         if os.path.exists(name): os.unlink(name)
 
 
-def invalidate_template():
-    """Archive stale edit workbook before an automatic price/stock write."""
-    p=_path()
-    if p.exists():
-        backup=p.with_name('market_edit_template.before_auto_price_stock.xlsx')
-        os.replace(p,backup)
 
 
 def _signature(rows):
@@ -191,33 +185,6 @@ def export_move(data,cfg,source_key,target,matcher):
     finally: wb.close()
 
 
-def apply_auto_add(cfg,category,text,stock,matcher):
-    """Existing relay contract: new option at zero, re-read ID, then update stock.
-    No blind retry. Server-side full-product safety checks remain in effect.
-    """
-    if not os.environ.get('RELAY_BASE_URL','').strip() or not os.environ.get('RELAY_SHARED_TOKEN','').strip():
-        raise ValueError('네이버 API 중계 연결이 설정되지 않았습니다. 수동 방식으로 이용하세요.')
-    live=market.fetch_live_options(cfg)
-    p,desired=prepare_add(live,cfg,category,text,stock,matcher)
-    old=ms.snapshot([r for r in live if r['product']==p]); new=desired[-1]
-    if any(r['stock'] for r in old): raise ValueError('기존 API 안전조건: 선택 카테고리 전체 옵션 재고를 먼저 0으로 설정해야 합니다.')
-    market_sales_plan={'product':p,'expected':old,'desired':old+[{**new,'stock':0}]}
-    ms.push_structure(market_sales_plan)
-    # From here on failure may mean partial success; caller must re-query, never retry automatically.
-    live=market.fetch_live_options(cfg)
-    found=[r for r in live if r['product']==p and r['label']==new['label']]
-    if len(found)!=1 or found[0]['stock']!=0 or found[0]['price']!=0 or not found[0]['enabled']:
-        raise ValueError('옵션 추가 후 재조회 결과 불일치. 판매자센터를 확인하세요.')
-    current=found[0]
-    if stock:
-        market.push_live_options([current],absolute={market.option_key(current):stock})
-        live=market.fetch_live_options(cfg)
-    found=[r for r in live if market.option_key(r)==market.option_key(current) and r['label']==new['label']]
-    if len(found)!=1 or found[0]['stock']!=stock or found[0]['price']!=0 or not found[0]['enabled']:
-        raise ValueError('신규 옵션 재고 확인 실패. 판매자센터를 확인하세요.')
-    if sorted(ms.snapshot([r for r in live if r['product']==p and market.option_key(r)!=market.option_key(current)]),key=lambda r:r['id'])!=sorted(old,key=lambda r:r['id']):
-        raise ValueError('기존 옵션 재조회 결과가 달라졌습니다. 판매자센터를 확인하세요.')
-    return live
 
 
 def validate_edit_upload(data,cfg):
@@ -253,22 +220,6 @@ def export_delete(data,cfg,category,keys):
     finally: wb.close()
 
 
-def apply_auto_delete(cfg,category,keys):
-    if not os.environ.get('RELAY_BASE_URL','').strip() or not os.environ.get('RELAY_SHARED_TOKEN','').strip():
-        raise ValueError('네이버 API 중계 연결이 설정되지 않았습니다.')
-    live=market.fetch_live_options(cfg)
-    if _signature(live)!=_signature(cfg['options']): raise ValueError('최신 옵션을 먼저 불러와 상품목록을 저장하세요.')
-    p=cfg['categories'][category]; current=[r for r in live if r['product']==p]
-    keys={tuple(k) for k in keys}; chosen=[r for r in current if market.option_key(r) in keys]
-    if not keys or len(chosen)!=len(keys) or len(chosen)==len(current): raise ValueError('삭제할 옵션을 다시 선택하세요. 마지막 옵션은 삭제 불가합니다.')
-    if any(r['stock'] for r in current): raise ValueError('기존 API 안전조건: 카테고리 전체 옵션 재고를 먼저 0으로 설정하세요.')
-    ids={r['id'] for r in chosen}; old=ms.snapshot(current); desired=[r for r in old if r['id'] not in ids]
-    if not any(r['price']==0 for r in desired): raise ValueError('삭제 후 옵션가 0원인 상품이 최소 1개 필요합니다.')
-    ms.push_structure({'product':p,'expected':old,'desired':desired})
-    after=market.fetch_live_options(cfg)
-    if sorted(ms.snapshot([r for r in after if r['product']==p]),key=lambda r:r['id'])!=sorted(desired,key=lambda r:r['id']):
-        raise ValueError('삭제 후 재조회 결과 불일치. 판매자센터를 확인하세요.')
-    return after
 
 
 # Batch structural edits. Original rows are never mutated; a draft is not a
@@ -384,49 +335,3 @@ def export_batch(data,cfg,operation,entries,matcher):
         _trim(ws,header,cols,keep)
         return _bytes(wb),{'step':step,'count':len(entries),'parents':len(keep),'zero_count':len(zero_keys)}
     finally: wb.close()
-
-
-def prepare_auto_batch(cfg,operation,entries,matcher):
-    """Read-only preview with exact stock, price and ID snapshots."""
-    if operation not in ('add','delete','move'): raise ValueError('지원하지 않는 작업입니다.')
-    live=market.fetch_live_options(cfg)
-    bases={}
-    for r in live:
-        base=ms.integer(r.get('base'),'카테고리 기본 판매가',1)
-        if r['product'] in bases and bases[r['product']]!=base: raise ValueError('기본 판매가 불일치')
-        bases[r['product']]=base
-    if operation=='add' and any(ms.integer(e[2],'신규 재고')!=0 for e in entries):
-        raise ValueError('자동 추가는 신규 재고 0개로 등록합니다. 기존 입력 재고를 0으로 변경하세요.')
-    plans,selected=batch_plan(live,cfg,operation,entries,matcher,bases)
-    for r in live:
-        if market.option_key(r) in selected and r['stock']!=0:
-            raise ValueError(f"{r['label']}: 삭제/이동할 옵션만 재고를 0으로 설정한 뒤 다시 조회하세요. 다른 옵션은 변경할 필요 없습니다.")
-    for p,plan in plans.items():
-        plan['base']=bases[p]
-        check=ms.push_structure(plan,dry_run=True)
-        if check.get('dry_run') is not True: raise ValueError('미리보기 전용 중계 응답 확인 실패')
-    return plans
-
-
-def apply_auto_batch(cfg,operation,entries,matcher,preview):
-    """Revalidate confirmed preview before writes; never automatically retry."""
-    plans=prepare_auto_batch(cfg,operation,entries,matcher)
-    if plans!=preview: raise ValueError('미리보기 이후 옵션/재고/가격 변경됨. 다시 미리보기를 실행하세요.')
-    def verify(current,p,desired):
-        actual=ms.snapshot([r for r in current if r['product']==p]); by_label={r['label']:r for r in actual}
-        if len(actual)!=len(desired) or len(by_label)!=len(actual): raise ValueError('구성 변경 후 옵션 수 불일치')
-        for r in desired:
-            found=by_label.get(r['label'])
-            if not found or any(found[k]!=r[k] for k in ('price','enabled','stock')) or (r['id'] is not None and found['id']!=r['id']):
-                raise ValueError('옵션 구성/고유번호/재고 재조회 불일치')
-    completed=[]
-    for p,plan in plans.items():
-        try:
-            result=ms.push_structure(plan)
-            verify(result['options'],p,plan['desired'])
-            completed.append(p)
-        except Exception as e:
-            raise RuntimeError(f'완료 상품번호 {completed}, 현재 상품번호 {p} 반영 여부 확인 필요: {e}') from e
-    live=market.fetch_live_options(cfg)
-    for p,plan in plans.items(): verify(live,p,plan['desired'])
-    return live

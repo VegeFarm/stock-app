@@ -104,11 +104,6 @@ def export_excel(ws,header,rows,edit_plan):
         if idx!=n: ws.delete_rows(idx)
 
 
-def push_structure(plan,dry_run=False):
-    body={k:plan[k] for k in ('product','expected','desired')}
-    if 'base' in plan: body['base']=plan['base']
-    body['dry_run']=dry_run
-    return market.relay_call('/naver/market/options/structure-v2',body)
 
 
 def editor_edits(original, state):
@@ -317,68 +312,3 @@ def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=Non
 def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
     # Preserve the stock-only interface for callers that do not need display reasons.
     return automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)[0]
-
-
-def combined_changes(rows,results,prices,stocks,force_zero=False):
-    """Same absolute targets and fail-closed states as export_price_stock."""
-    import market_pricing as mp
-    calc={option_identity(r):r for r in results}; source={option_identity(r):r for r in rows}
-    if len(source)!=len(rows) or len(calc)!=len(results) or set(source)!=set(calc): raise ValueError('옵션 계산 결과 불일치')
-    groups=defaultdict(list); changed_prices=set(); changes=[]
-    for k,r in source.items():
-        c=calc[k]; base=integer(r.get('base'),'기본 판매가',1)
-        if c['base']!=base or c['label']!=r['label']: raise ValueError('가격 계산 기준 불일치')
-        status=c['status']; extra=r['price']; stock=r['stock']
-        if status not in ('설정 확인 필요','판매 제한'):
-            if k in prices:
-                target=integer(prices[k],'적용 판매가'); low,high=mp.option_bounds(base)
-                if not low<=target<=high: raise ValueError('옵션가 허용 범위 초과')
-                extra=target-base
-            stock=integer(stocks.get(k,stock),'변경 재고')
-        if force_zero or status=='판매 제한': stock=0
-        groups[k[0]].append(extra)
-        if extra!=r['price']: changed_prices.add(k[0])
-        if extra!=r['price'] or stock!=r['stock']:
-            changes.append({'product':k[0],'id':k[1],'origin':str(r['origin']),'label':r['label'],'base':base,'enabled':r['enabled'],'expected_price':r['price'],'expected_stock':r['stock'],'price':extra,'stock':stock})
-    for p in changed_prices:
-        if 0 not in groups[p]: raise ValueError('카테고리 '+p+': 옵션가 0원인 상품이 최소 1개 필요합니다. 가격책정 규칙을 확인하세요.')
-    return changes
-
-
-def prepare_excel_combined(cfg, rows, results, prices, stocks, parents, *, force_zero=False):
-    """Excel is the sole pricing source. Read only the registered market options.
-
-    All option IDs, names, usage, price, stock and base must still match the Excel.
-    The live origin ID is attached only after that check; never guessed from the channel ID.
-    """
-    if not rows or {str(r['product']) for r in rows} != set(cfg['categories'].values()):
-        raise ValueError('엑셀에 등록된 장보기 카테고리가 모두 필요합니다.')
-    def index(items):
-        out={option_identity(r):r for r in items}
-        if len(out)!=len(items): raise ValueError('중복 옵션번호: 다시 불러오세요.')
-        return out
-    source=index(rows)
-    live=market.fetch_live_options(cfg)
-    actual=index(live)
-    if set(source)!=set(actual):
-        raise ValueError('엑셀과 네이버의 옵션 구성이 다릅니다. 최신 전체 수정양식을 다시 업로드하세요.')
-    enriched=[]
-    for key,r in source.items():
-        current=actual[key]
-        base=integer(parents.get(key[0]),'엑셀 기본 판매가',1)
-        if any(r[k]!=current.get(k) for k in ('label','enabled','price','stock')) or current.get('base')!=base:
-            raise ValueError(f"{r['label']}: 엑셀 이후 장보기 옵션 가격·재고·이름 또는 기본 판매가가 변경되었습니다. 최신 전체 수정양식을 다시 업로드하세요. 반영하지 않았습니다.")
-        origin=str(current.get('origin',''))
-        if not origin.isdigit() or int(origin)<=0: raise ValueError('네이버 원상품번호 확인 필요')
-        enriched.append({**r,'base':base,'origin':origin})
-    changes=combined_changes(enriched,results,prices,stocks,force_zero)
-    affected={c['product'] for c in changes}
-    expected={p:snapshot([r for r in enriched if r['product']==p]) for p in sorted(affected)}
-    return changes,expected
-
-
-def push_combined(changes,expected=None):
-    if not changes: return {'ok':True,'sent':0}
-    body={'changes':changes}
-    if expected is not None: body['expected_options']=expected
-    return market.relay_call('/naver/market/options/price-stock',body)

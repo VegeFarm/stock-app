@@ -534,71 +534,8 @@ def _catalog_batch_download(cfg,matcher,data,operation,entries):
     st.download_button(label,payload,filename,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_catalog_batch_dl_'+operation,disabled=not (payload and confirmed),use_container_width=True)
 
 
-def _catalog_auto_batch_commit(cfg,matcher,operation,entries,preview):
-    try:
-        latest=market.load_config()
-        if market.catalog_state(latest)!=market.catalog_state(cfg): raise ValueError('저장된 상품목록이 변경되었습니다. 다시 선택하세요.')
-        live=catalog_edit.apply_auto_batch(latest,operation,entries,matcher,preview)
-        latest_after=market.load_config()
-        if market.catalog_state(latest_after)!=market.catalog_state(latest):
-            raise ValueError('네이버 적용 후 저장된 상품목록이 변경되었습니다. 최신 옵션을 불러와 저장하세요.')
-        new=market._commit_catalog(latest_after,live,'상품목록 관리(자동 일괄 '+operation+')',matcher)
-        for k in ('market_catalog_add_live','market_stock_file_bytes','market_price_result','market_catalog_batch_state','market_catalog_auto_preview_add','market_catalog_auto_preview_delete','market_catalog_auto_preview_move'):
-            st.session_state.pop(k,None)
-        st.session_state['market_manual_reset_upload']=True
-        st.session_state['market_catalog_feedback']='네이버 옵션 변경 및 재조회 확인 완료'
-        _save(new,catalog=True,notice=True)
-    except Exception as e:
-        st.error(f'적용 또는 재조회 실패: {e}. 일부 카테고리만 적용되었을 수 있습니다. 네이버 실제 반영 여부를 먼저 확인하세요. 자동 재시도하지 않습니다.')
 
 
-def _catalog_auto_controls(cfg,matcher,code,entries,revision):
-    import os
-    configured=bool(os.environ.get('RELAY_BASE_URL','').strip() and os.environ.get('RELAY_SHARED_TOKEN','').strip())
-    if not configured: st.info('네이버 API 중계 연결 필요')
-    st.caption('기존 옵션 재고 유지 · 신규 옵션 0개 · 삭제/이동 대상만 0개 필요 · 여러 카테고리 순차 반영')
-    st.warning('번호 재정렬 시 옵션번호가 변경될 수 있습니다. 진행 중 주문을 확인하고 주문이 적은 시간에 작업하세요. 조회와 수정 사이 주문 발생을 완전히 차단할 수 없습니다.')
-    fingerprint=_catalog_edit_fingerprint(b'',code,entries,revision)
-    key='market_catalog_auto_preview_'+code
-    error_key=key+'_error'; attempt_key=key+'_attempt'
-    previous=st.session_state.get(key)
-    if previous and previous['fingerprint']!=fingerprint:
-        st.session_state.pop(key,None)
-        st.info('선택 내용이 변경되었습니다. 다시 미리보기를 실행하세요.')
-    if st.button('네이버 최신 정보로 변경사항 미리보기',disabled=not (configured and entries),key='market_batch_preview_'+code,use_container_width=True):
-        st.session_state.pop(key,None); st.session_state.pop(error_key,None)
-        st.session_state[attempt_key]=st.session_state.get(attempt_key,0)+1
-        try:
-            with st.spinner('네이버 최신 옵션 조회 및 변경 가능 여부 검증 중…'):
-                plans=catalog_edit.prepare_auto_batch(cfg,code,entries,matcher)
-            if not plans: raise ValueError('반영할 변경사항이 없습니다.')
-            st.session_state[key]={'fingerprint':fingerprint,'plans':plans}
-        except Exception as e:
-            st.session_state[error_key]=(fingerprint,str(e))
-    preview=st.session_state.get(key)
-    ready=bool(configured and entries and preview and preview['fingerprint']==fingerprint and preview['plans'])
-    error=st.session_state.get(error_key)
-    if error and error[0]==fingerprint: st.error('미리보기 실패: '+error[1])
-    if ready:
-        plans=preview['plans']; cats={v:k for k,v in cfg['categories'].items()}
-        display=[]
-        for p,plan in plans.items():
-            old={r['id']:r for r in plan['expected']}; kept={r['id'] for r in plan['desired'] if r['id'] is not None}
-            for r in plan['desired']:
-                prev=old.get(r['id']); display.append({'카테고리':cats[p],'변경 전':prev['label'] if prev else '신규','변경 후':r['label'],'기존 재고':prev['stock'] if prev else 0,'반영 재고':r['stock'],'옵션가':r['price']})
-            for i,r in old.items():
-                if i not in kept: display.append({'카테고리':cats[p],'변경 전':r['label'],'변경 후':'삭제','기존 재고':r['stock'],'반영 재고':0,'옵션가':r['price']})
-        st.dataframe(pd.DataFrame(display),hide_index=True,use_container_width=True)
-        st.success('미리보기 검증 완료. 아래 확인 후 네이버에 반영할 수 있습니다.')
-    else:
-        st.caption('변경할 상품 선택 → 미리보기 성공 → 확인 체크 후 자동 반영할 수 있습니다.')
-    confirm_key='market_batch_auto_confirm_'+_catalog_edit_fingerprint(b'',fingerprint,st.session_state.get(attempt_key,0),ready)
-    confirmed=st.checkbox('변경 내용과 진행 중 주문을 확인했으며 실제 네이버에 반영합니다.',key=confirm_key,disabled=not ready)
-    if st.button('네이버에 일괄 반영',disabled=not (ready and confirmed),key='market_batch_auto_apply_'+code,use_container_width=True):
-        if ready and confirmed:
-            st.session_state.pop(key,None)
-            with st.spinner('네이버 변경 및 재조회 검증 중…'):
-                _catalog_auto_batch_commit(cfg,matcher,code,entries,preview['plans'])
 
 
 def _render_catalog_add(cfg,matcher):
@@ -607,13 +544,12 @@ def _render_catalog_add(cfg,matcher):
         if not available:
             st.caption('카테고리 상품번호를 먼저 저장하세요.'); return
         state=_catalog_edit_state(cfg)
-        mode=st.radio('처리 방식',['수동','자동'],horizontal=True,label_visibility='collapsed',key='market_catalog_add_mode')
         if hasattr(st,'segmented_control'):
             operation=st.segmented_control('작업 선택',['상품 추가','상품 삭제'],default='상품 추가',label_visibility='collapsed',key='market_catalog_operation')
         else:
             operation=st.radio('작업 선택',['상품 추가','상품 삭제'],horizontal=True,label_visibility='collapsed',key='market_catalog_operation')
         if operation is None: return
-        data=_catalog_source_note(_catalog_edit_source(cfg)) if mode=='수동' else None
+        data=_catalog_source_note(_catalog_edit_source(cfg))
         entries=[]
         if operation=='상품 추가':
             code='add'
@@ -626,10 +562,9 @@ def _render_catalog_add(cfg,matcher):
                     with cols[j]:
                         if field=='cat': st.selectbox('카테고리',available,key=key,label_visibility='collapsed',on_change=_store_widget,args=args)
                         elif field=='name': st.text_input('상품명',key=key,placeholder='예: 셀러리악 1통',label_visibility='collapsed',on_change=_store_widget,args=args)
-                        elif mode=='자동': st.write('0')
                         else: st.number_input('재고 설정',min_value=0,max_value=99999999,step=1,key=key,label_visibility='collapsed',on_change=_store_widget,args=args)
                 cols[3].button('✕',key=f"market_batch_remove_{state['revision']}_{i}",on_click=_drop_add_row,args=(state,i),help='입력 행 삭제')
-                if str(r['name']).strip(): entries.append((r['cat'],r['name'],0 if mode=='자동' else r['stock']))
+                if str(r['name']).strip(): entries.append((r['cat'],r['name'],r['stock']))
             st.button('＋ 상품 입력 행 추가',key='market_batch_add_row',on_click=_new_add_row,args=(state,available))
             st.caption(f'추가 예정 상품: {len(entries)}개 · 신규 옵션 추가금액은 0원입니다. 등록 전 판매가를 확인하세요.')
         else:
@@ -649,9 +584,7 @@ def _render_catalog_add(cfg,matcher):
                 st.dataframe(pd.DataFrame([{'카테고리':r['category'],'옵션명':market.option_text(r['label'])} for r in chosen]),hide_index=True,use_container_width=True)
             st.button('삭제 선택 초기화',key='market_batch_delete_clear',on_click=_clear_choices,args=(state,'deletes'))
         st.markdown('---')
-        if mode=='수동': _catalog_batch_download(cfg,matcher,data,code,entries)
-        else:
-            _catalog_auto_controls(cfg,matcher,code,entries,state['revision'])
+        _catalog_batch_download(cfg,matcher,data,code,entries)
 
 
 def _render_catalog_move(cfg,matcher):
@@ -660,8 +593,7 @@ def _render_catalog_move(cfg,matcher):
         if len(available)<2 or not cfg['options']:
             st.caption('두 개 이상의 카테고리와 저장된 상품목록이 필요합니다.'); return
         state=_catalog_edit_state(cfg)
-        mode=st.radio('처리 방식',['수동','자동'],horizontal=True,key='market_catalog_move_mode')
-        data=_catalog_source_note(_catalog_edit_source(cfg)) if mode=='수동' else None
+        data=_catalog_source_note(_catalog_edit_source(cfg))
         current=state['filters'].get('move',available[0]); current=current if current in available else available[0]
         ck=_catalog_widget(state,'filter','move',current)
         cat=st.selectbox('현재 카테고리 선택',available,key=ck,on_change=_store_widget,args=(ck,state['filters'],'move'))
@@ -689,8 +621,7 @@ def _render_catalog_move(cfg,matcher):
         for r,target,token in chosen:
             left,right=st.columns([5,1]); left.write(f"{market.option_text(r['label'])} · {r['category']} → {target}")
             right.button('취소',key='market_batch_move_cancel_'+token,on_click=_cancel_move,args=(state,token))
-        if mode=='수동': _catalog_batch_download(cfg,matcher,data,'move',entries)
-        else: _catalog_auto_controls(cfg,matcher,'move',entries,state['revision'])
+        _catalog_batch_download(cfg,matcher,data,'move',entries)
 
 
 def render_pricing(cfg,a):
@@ -1082,7 +1013,7 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     stocks,shortages=market_sales.automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)
     if force_zero:
         stocks={market_sales.option_identity(r):0 for r in rows}
-        st.warning('모든 재고 0 적용 중: 장보기 전체 옵션의 변경 재고를 0으로 설정합니다. 가격 재계산을 누르면 자동 재고 설정으로 돌아갑니다. 네이버 일괄 반영 또는 수정양식 업로드를 해야 실제 반영됩니다.')
+        st.warning('모든 재고 0 적용 중: 장보기 전체 옵션의 변경 재고를 0으로 설정합니다. 가격 재계산을 누르면 자동 재고 설정으로 돌아갑니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
     if not rows: raise ValueError('등록된 옵션이 없습니다.')
     st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다.')
     st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색, 변동 없음은 기본색. 판매 제한·기준 재고 부족은 빨간색 0, 설정 확인 필요는 기존 가격'+(' 유지(모든 재고 0 우선 적용).' if force_zero else '·재고 유지입니다.'))
@@ -1100,10 +1031,6 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
 
 def render_manual_stock(cfg,a):
     import hashlib
-    feedback=st.session_state.pop('market_excel_auto_feedback',None)
-    if feedback: st.success(feedback)
-    failure=st.session_state.pop('market_excel_auto_failure',None)
-    if failure: st.error(failure)
     st.subheader('엑셀 파일 불러오기')
     f=st.file_uploader('스마트스토어 전체 상품 수정양식 엑셀(.xlsx)을 업로드하세요',type=['xlsx'],key='market_stock_xlsx',on_change=_manual_upload_changed)
     # Widget values may be cleaned up when switching pages; keep the original bytes
@@ -1153,52 +1080,20 @@ def render_manual_stock(cfg,a):
     if any(r['status']=='설정 확인 필요' for r in results):
         st.warning('설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격을 유지하고 재고만 0으로 반영합니다.' if force_zero else '설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격과 재고를 유지합니다.')
     fingerprint=hashlib.sha256(json.dumps([token,force_zero,changes],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
-    import os
-    configured=bool(os.environ.get('RELAY_BASE_URL','').strip() and os.environ.get('RELAY_SHARED_TOKEN','').strip())
     checked=st.checkbox('가격·재고 변경사항과 실제 재고를 확인했습니다.',key='market_combined_confirm_'+fingerprint)
     payload=b''
-    # A single calculation drives both the existing workbook and the API targets.
+    # Export only; no Naver write requests from this page.
     wb=load_workbook(io.BytesIO(data))
     try:
         market_sales.export_price_stock(wb.active,header,rows,results,prices,stocks,force_zero=force_zero)
         out=io.BytesIO(); wb.save(out); payload=out.getvalue()
     except ValueError as e: st.warning(str(e))
     finally: wb.close()
+    # Protect any workbook left over from an uncertain V4 write. A fresh upload clears this legacy marker.
     blocked=st.session_state.get('market_excel_auto_blocked_source')==source
-    if blocked: st.warning('이 엑셀로 자동 반영을 시도했습니다. 실제 네이버 반영 결과를 확인하고 최신 수정양식을 다시 업로드하세요. 자동 재시도하지 않습니다.')
-    if not configured: st.info('네이버 API 중계 미연결: 수정양식 다운로드는 사용할 수 있습니다.')
-    st.caption('수동은 수정양식 다운로드 후 판매자센터에 업로드합니다. 자동은 최신 장보기 옵션만 재조회하여 엑셀과 일치할 때 반영합니다. 기준 일반상품 가격·재고는 엑셀 기준이며 자동 조회하지 않습니다.')
-    left,right=st.columns(2)
-    with left:
-        st.download_button('⬇️ 가격·재고 통합 수정양식 다운로드',payload,'천원의장보기_가격재고수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_combined_dl_'+fingerprint,disabled=not (checked and payload and not blocked),use_container_width=True)
-    with right:
-        apply=st.button('네이버 가격·재고 일괄 반영',disabled=not (checked and payload and configured and not blocked),key='market_excel_combined_apply_'+fingerprint,use_container_width=True)
-    if apply and checked and payload and configured and not blocked:
-        attempted=False
-        try:
-            if market.load_config()!=cfg: raise ValueError('프로그램 설정이 변경되었습니다. 다시 계산하세요.')
-            with st.spinner('엑셀과 네이버 최신 장보기 옵션 검증 중…'):
-                api_changes,expected=market_sales.prepare_excel_combined(cfg,rows,results,prices,stocks,price_inputs[1],force_zero=force_zero)
-            if not api_changes: raise ValueError('반영할 가격·재고 변경사항이 없습니다.')
-            # The structural-edit workbook is now potentially stale. Preserve a backup,
-            # but never keep using the pre-write file as a current manual edit template.
-            catalog_edit.invalidate_template()
-            attempted=True
-            st.session_state['market_excel_auto_blocked_source']=source
-            with st.spinner('네이버 가격·재고 일괄 반영 및 재조회 검증 중…'):
-                result=market_sales.push_combined(api_changes,expected)
-            if result.get('sent')!=len(api_changes): raise ValueError('반영 건수 확인 필요')
-            st.session_state['market_excel_auto_feedback']=f"네이버 가격·재고 반영 및 재조회 검증 완료: {result['sent']}개 옵션. 최신 수정양식을 다시 업로드하세요."
-            for k in ('market_stock_file_bytes','market_price_result','market_manual_force_zero_source'):
-                st.session_state.pop(k,None)
-            st.session_state['market_manual_reset_upload']=True
-            st.rerun()
-        except Exception as e:
-            if attempted:
-                st.session_state['market_excel_auto_failure']=f'반영 중단 또는 실패: {e}. 일부 변경이 반영되었을 수 있습니다. 실제 네이버 재고·가격을 확인하고 최신 엑셀을 다시 업로드하세요.'
-                st.rerun()
-            else:
-                st.error(f'반영 전 검증 실패: {e}')
+    if blocked: st.warning('이전 자동 반영을 시도했던 엑셀입니다. 실제 네이버 반영 결과를 확인하고 최신 수정양식을 다시 업로드하세요.')
+    st.caption('수정양식 다운로드 후 네이버 판매자센터에 직접 업로드하세요.')
+    st.download_button('⬇️ 가격·재고 통합 수정양식 다운로드',payload,'천원의장보기_가격재고수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_combined_dl_'+fingerprint,disabled=not (checked and payload and not blocked),use_container_width=True)
 
 
 def render_stock(cfg,a):
