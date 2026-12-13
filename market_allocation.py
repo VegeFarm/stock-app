@@ -360,30 +360,45 @@ def combined_display(cfg,normal,options,ctx,normal_rows=None):
     return out,warnings
 
 
+def apply_rule_edits(latest,current,edited,names):
+    """Validate edited values and use the hidden product identity, never the row number."""
+    if list(edited.index)!=list(names) or set(names)!=set(current):
+        raise ValueError('상품목록/설정이 변경되었습니다. 다시 확인하세요.')
+    changes={}
+    for n in names:
+        row=edited.loc[n]
+        if row['장보기 옵션']!=current[n]['label']:
+            raise ValueError('장보기 옵션 연결이 변경되었습니다. 다시 확인하세요.')
+        rate=D(row['배분비율']); cap=D(row['최대재고'])
+        if not 0<=rate<=100 or not 0<=cap<=99999999 or cap!=int(cap):
+            raise ValueError('배분 설정값 확인 필요')
+        changes[n]={'enabled':bool(row['사용']),'rate':float(rate),'cap':int(cap),'binding':binding(current[n])}
+    for p in latest['products']:
+        if p['name'] in changes: p['allocation']=changes[p['name']]
+
+
 def render(cfg,a):
     import streamlit as st
     import pandas as pd
+    from hashlib import sha256
     from stock import _bulk_ordered_names
     bulk=read_bulk(); matcher=context(a)[0]; links=eligible(bulk,cfg,matcher)
-    st.caption('재고일괄변경 상품목록·순서 자동 연동 · 중복/미등록 장보기 상품 제외 · 최대 재고는 장보기 옵션 개수 기준')
-    names=_bulk_ordered_names(bulk); products={p['name']:p for p in bulk['products']}
+    st.caption('재고일괄변경 상품목록·순서 자동 연동 · 중복/미등록 장보기 상품 제외 · 최대 재고는 장보기 옵션 개수 기준 · 배분비율은 숫자만 입력하세요.')
+    names=[n for n in _bulk_ordered_names(bulk) if n in links]
+    products={p['name']:p for p in bulk['products']}
     rows=[]
-    for i,n in enumerate(names,1):
-        if n not in links: continue
+    for n in names:
         r=products[n].get('allocation') or {}; o=links[n]
-        rows.append({'번호':i,'상품명':n,'장보기 옵션':o['label'],'사용':bool(r.get('enabled') and r.get('binding')==binding(o)),'배분 비율(%)':float(r.get('rate',20)),'최대 재고':int(r.get('cap',20))})
+        rows.append({'장보기 옵션':o['label'],'배분비율':float(r.get('rate',20)),'최대재고':int(r.get('cap',20)),'사용':bool(r.get('enabled') and r.get('binding')==binding(o))})
     if not rows: st.info('자동배분 가능한 상품이 없습니다. 재고일괄변경 및 장보기 상품목록을 먼저 저장하세요.'); return
-    with st.form('market_allocation_form'):
-        edited=st.data_editor(pd.DataFrame(rows),hide_index=True,use_container_width=True,disabled=['번호','상품명','장보기 옵션'],column_config={'사용':st.column_config.CheckboxColumn('사용'),'배분 비율(%)':st.column_config.NumberColumn('배분 비율(%)',min_value=0,max_value=100,step=1),'최대 재고':st.column_config.NumberColumn('최대 재고',min_value=0,max_value=99999999,step=1,format='%d')},key='market_allocation_editor')
+    # Keep product identity in the hidden index; reset the widget if order/binding changes.
+    frame=pd.DataFrame(rows,index=pd.Index(names,name='상품명'))
+    signature=sha256(json.dumps([names,rows,[binding(links[n]) for n in names]],ensure_ascii=False).encode()).hexdigest()[:20]
+    with st.form('market_allocation_form_'+signature):
+        edited=st.data_editor(frame,hide_index=True,num_rows='fixed',use_container_width=True,disabled=['장보기 옵션','_index'],column_config={'배분비율':st.column_config.NumberColumn('배분비율',min_value=0,max_value=100,step=1,format='%g%%',required=True),'최대재고':st.column_config.NumberColumn('최대재고',min_value=0,max_value=99999999,step=1,format='%d',required=True),'사용':st.column_config.CheckboxColumn('사용',required=True)},key='market_allocation_editor_'+signature)
         save=st.form_submit_button('💾 자동배분 규칙 저장',use_container_width=True,type='primary')
     if save:
         latest=read_bulk(); mc=market.load_config(); current=eligible(latest,mc,matcher)
         if latest!=bulk or {n:binding(o) for n,o in current.items()}!={n:binding(o) for n,o in links.items()}: raise ValueError('상품목록/설정이 변경되었습니다. 다시 확인하세요.')
-        edited=edited.set_index('상품명')
-        for p in latest['products']:
-            n=p['name']
-            if n not in current: continue
-            row=edited.loc[n]; rate=D(row['배분 비율(%)']); cap=D(row['최대 재고'])
-            if not 0<=rate<=100 or not 0<=cap<=99999999 or cap!=int(cap): raise ValueError('배분 설정값 확인 필요')
-            p['allocation']={'enabled':bool(row['사용']),'rate':float(rate),'cap':int(cap),'binding':binding(current[n])}
+        apply_rule_edits(latest,current,edited,names)
         write_bulk(latest); st.success('자동배분 규칙 저장 완료'); st.rerun()

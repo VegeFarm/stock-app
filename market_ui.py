@@ -731,31 +731,26 @@ def render_pricing(cfg,a):
                 status='정상' if (unit,qty)==(r['unit'],mp.dec(r['qty'])) else '설정 확인 필요'
             except ValueError as e:
                 spec='—'; status=str(e)
-            records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']], '설정값':r['amount'], '기준 일반상품번호':r.get('reference_product',''), '상태':status,'규격 확인':False,'삭제':False})
+            records.append({'상품명':r['name'],'장보기 규격':spec,'방식':labels[r['method']], '설정값':r['amount'], '기준 일반상품번호':r.get('reference_product',''), '상태':status,'선택':False})
         from hashlib import sha256
         table_key='market_price_exceptions_'+sha256(json.dumps([conf['rules'],records],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
-        st.caption('표에서 방식·설정값을 직접 수정하세요. 삭제할 행은 맨 오른쪽 삭제에 체크하세요. 삭제하면 해당 상품은 기본 자동 계산으로 전환됩니다. 판매가 비율은 필요할 때 기준 일반상품번호를 입력하고, 변경된 규격은 확인 체크 후 저장하세요.')
+        st.caption('표에서 방식·설정값을 직접 수정하고 적용할 행을 체크한 뒤 저장 또는 삭제 버튼을 누르세요. 변경된 판매 규격은 선택한 행을 저장하면 함께 반영됩니다. 판매가 비율은 필요할 때 기준 일반상품번호를 입력하세요.')
         with st.form(table_key+'_form'):
             edited=st.data_editor(pd.DataFrame(records),hide_index=True,num_rows='fixed',use_container_width=True,key=table_key+'_editor',height=min(650,38+35*len(records)),disabled=['상품명','장보기 규격','상태'],column_config={
                 '방식':st.column_config.SelectboxColumn(options=list(labels.values()),required=True),
                 '설정값':st.column_config.NumberColumn(min_value=1,step=1,required=True),
                 '기준 일반상품번호':st.column_config.TextColumn(help='판매가 비율 방식만 사용'),
-                '규격 확인':st.column_config.CheckboxColumn(help='변경된 판매 규격 확인 후 체크'),
-                '삭제':st.column_config.CheckboxColumn(help='체크하면 예외 규칙만 삭제하고 기본 자동 계산으로 전환')})
+                '선택':st.column_config.CheckboxColumn(label=' ',width='small',help='저장 또는 삭제할 행 선택')})
             c_save,c_delete=st.columns([1,1],gap='small')
             with c_save:
                 save_changes=st.form_submit_button('💾 예외 규칙 변경사항 저장',use_container_width=True)
             with c_delete:
                 delete_selected=st.form_submit_button('🗑️ 선택한 예외 규칙 삭제',use_container_width=True)
-            st.caption('선택 삭제 버튼은 체크한 예외만 삭제하며, 다른 행의 미저장 수정은 반영하지 않습니다.')
+            st.caption('저장·삭제는 체크한 행에만 적용됩니다. 삭제하면 해당 상품은 기본 자동 계산으로 전환됩니다.')
             if save_changes or delete_selected:
                 try:
                     edited_rows=edited.to_dict('records')
-                    if delete_selected:
-                        selected={r['상품명'] for r in edited_rows if r.get('삭제',False)}
-                        if not selected: raise ValueError('삭제할 예외 규칙에 체크하세요.')
-                        edited_rows=[{**r,'삭제':r['상품명'] in selected} for r in records]
-                    updated=mp.edit_exception_rules(conf['rules'],records,edited_rows,catalog_rows,labels)
+                    updated=mp.edit_exception_rules(conf['rules'],records,edited_rows,catalog_rows,labels,action='delete' if delete_selected else 'save')
                     if updated==conf['rules']: st.info('변경사항이 없습니다.')
                     else:
                         cfg['pricing']=mp.validate({**conf,'rules':updated}); _save(cfg)
@@ -1068,22 +1063,22 @@ def render_manual_stock(cfg,a):
     if not data: return
     source=hashlib.sha256(data).hexdigest()[:20]
     st.caption('현재 엑셀을 유지합니다. 다른 설정 화면에서 저장하고 돌아와도 재업로드할 필요가 없습니다.')
-    # Restore the pre-layout button sizing (content width, not stretched).
-    # Keep the three controls on the left, with the remainder as empty space.
-    c_clear,c_recalc,c_zero,_=st.columns([1,1,1,3],gap='small')
-    with c_clear:
-        clear=st.button('불러온 엑셀 초기화',key='market_manual_clear')
-    with c_recalc:
-        recalc=st.button('가격 재계산',key='market_price_calculate')
-    with c_zero:
-        zero=st.button('모든 재고 0',key='market_manual_all_zero')
-    if clear:
-        _reset_sales_overrides()
-        st.session_state.pop('market_manual_force_zero_source',None)
-        st.session_state.pop('market_stock_file_bytes',None)
-        st.session_state.pop('market_price_result',None)
-        st.session_state['market_manual_reset_upload']=True
-        st.rerun()
+    # Content-width buttons stay adjacent, independent of the page width.
+    try:
+        actions=st.container(horizontal=True,gap='small')
+    except TypeError:  # Older Streamlit installations lack horizontal containers.
+        actions=st.container(key='market_sales_actions')
+        with actions:
+            st.markdown('<style>.st-key-market_sales_actions [data-testid="stHorizontalBlock"] > div {flex:0 0 auto !important;width:auto !important;min-width:0 !important;}</style>',unsafe_allow_html=True)
+            c_zero,c_recalc=st.columns(2,gap='small')
+            with c_zero:
+                zero=st.button('모든 재고 0',key='market_manual_all_zero')
+            with c_recalc:
+                recalc=st.button('가격 재계산',key='market_price_calculate')
+    else:
+        with actions:
+            zero=st.button('모든 재고 0',key='market_manual_all_zero')
+            recalc=st.button('가격 재계산',key='market_price_calculate')
     if recalc:
         st.session_state.pop('market_manual_force_zero_source',None)
     if zero:

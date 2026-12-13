@@ -140,42 +140,42 @@ def reset_exception(rule):
     return item
 
 
-def edit_exception_rules(rules, original, edited, catalog_rows, labels):
-    """Apply only edited rows, retaining other rules and unconfirmed specs."""
+def edit_exception_rules(rules, original, edited, catalog_rows, labels, *, action='save'):
+    """Apply the chosen action only to selected rows; save also accepts the live spec."""
+    if action not in ('save','delete'):
+        raise ValueError('예외 규칙 작업 확인 필요')
     before={r['상품명']:r for r in original}
     after={r['상품명']:r for r in edited}
     if len(before)!=len(original) or len(after)!=len(edited) or set(before)!=set(after):
         raise ValueError('예외 규칙 표의 상품 목록이 변경되었습니다. 다시 불러오세요.')
+    selected={name for name,row in after.items() if bool(row.get('선택',False))}
+    if not selected:
+        raise ValueError(('저장할' if action=='save' else '삭제할')+' 예외 규칙에 체크하세요.')
+    if not selected.issubset({r['name'] for r in rules if r['method']!='proportional'}):
+        raise ValueError('예외 규칙 목록이 변경되었습니다. 다시 불러오세요.')
     reverse={v:k for k,v in labels.items()}
     updated=[]
     for rule in rules:
         name=rule['name']
-        if name not in before:
+        if name not in selected:
             updated.append(rule); continue
-        old,new=before[name],after[name]
-        # Deletion must work even for a missing or changed catalog option.
-        if bool(new.get('삭제',False)):
+        # Delete ignores unsaved edits and works even for missing catalog options.
+        if action=='delete':
             updated.append(reset_exception(rule)); continue
+        new=after[name]
         method=reverse.get(new['방식'])
         if method is None: raise ValueError(name+': 가격책정 방식 확인 필요')
-        ref=str(new.get('기준 일반상품번호') or '').strip()
-        if method!='ratio': ref=''
-        confirm=bool(new.get('규격 확인',False))
-        changed=(new['방식']!=old['방식'] or new['설정값']!=old['설정값'] or ref!=old['기준 일반상품번호'] or confirm)
-        if not changed:
-            updated.append(rule); continue
-        item={**rule,'method':method}
-        item.pop('reference_product',None)
         if method=='proportional':
             updated.append(reset_exception(rule)); continue
+        item={**rule,'method':method}
+        item.pop('reference_product',None)
         try: u,q=catalog_spec(catalog_rows.get(name,[]))
         except ValueError as e: raise ValueError(name+': '+str(e))
-        if (u,q)!=(rule['unit'],dec(rule['qty'])) and not confirm:
-            raise ValueError(name+': 변경된 장보기 규격을 확인하고 규격 확인에 체크하세요.')
         amount=dec(new['설정값'])
         if amount<=0 or (method=='fixed' and amount!=int(amount)):
             raise ValueError(name+': 예외 설정값 확인 필요')
-        if method=='ratio' and ref:
+        ref=str(new.get('기준 일반상품번호') or '').strip() if method=='ratio' else ''
+        if ref:
             if not re.fullmatch(r'[0-9]+',ref) or int(ref)<=0: raise ValueError(name+': 기준 일반상품번호 확인 필요')
             item['reference_product']=ref
         item.update(unit=u,qty=float(q),amount=float(amount))
