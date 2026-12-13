@@ -102,6 +102,78 @@ def install_market_routes(app, token_provider, shared_token):
                     raise HTTPException(e.status_code, f'Completed channel products: {completed}; current result uncertain: {p}; {e.detail}')
             return {'ok':True,'sent':len(changes),'completed':completed}
 
+    @app.post('/naver/market/reference-products/read')
+    def market_reference_products(body:dict, authorization:str=Header(default='')):
+        auth(authorization)
+        products=body.get('products')
+        if not isinstance(products,list) or not 1<=len(products)<=8 or len(set(map(str,products)))!=len(products): raise HTTPException(400,'Invalid products')
+        result=[]
+        for p in products:
+            p=number(p); data=api('GET',f'/v2/products/channel-products/{p}')
+            origin=data.get('originProduct') or {}; channel=data.get('smartstoreChannelProduct') or {}
+            title=channel.get('channelProductName') or origin.get('name')
+            price=origin.get('salePrice'); stock=origin.get('stockQuantity'); issue=''
+            info=(origin.get('detailAttribute') or {}).get('optionInfo') or {}
+            groups=info.get('optionCombinationGroupNames') or {}; combo=info.get('optionCombinations') or []
+            simple=info.get('optionSimple') or []
+            simple_groups={str(x.get('groupName') or '').strip() for x in simple}
+            if combo and (str(groups.get('optionGroupName1') or '').strip()!='배송방법' or any(groups.get(k) for k in ('optionGroupName2','optionGroupName3','optionGroupName4'))): issue='일반상품 옵션별 판매 규격 확인 필요'
+            if simple and simple_groups!={'배송방법'}: issue='일반상품 옵션별 판매 규격 확인 필요'
+            if info.get('optionStandards') or info.get('optionCustom'): issue='일반상품 옵션별 판매 규격 확인 필요'
+            if combo and any(type(x.get('price',0)) is not int or x.get('price',0)!=0 for x in combo): issue='배송방법별 추가금액 확인 필요'
+            if type(price) is not int or price<=0: price=None; issue=issue or '일반상품 판매가 확인 필요'
+            if type(stock) is not int or stock<0: stock=None
+            if not title: raise HTTPException(422,'Missing normal product name')
+            result.append({'product':p,'title':title,'price':price,'stock':stock,'issue':issue,'active':origin.get('statusType') in ('SALE','OUTOFSTOCK') and channel.get('channelProductDisplayStatusType')=='ON'})
+        return {'ok':True,'products':result}
+
+    @app.post('/naver/market/options/price-stock')
+    def market_price_stock(body:dict, authorization:str=Header(default='')):
+        auth(authorization)
+        changes=body.get('changes')
+        if not isinstance(changes,list) or not 1<=len(changes)<=500: raise HTTPException(400,'Invalid changes')
+        grouped=defaultdict(list); seen=set()
+        for c in changes:
+            if not isinstance(c,dict): raise HTTPException(400,'Invalid change')
+            p,i=number(c.get('product')),number(c.get('id')); number(c.get('origin'))
+            if (p,i) in seen or type(c.get('enabled')) is not bool or not isinstance(c.get('label'),str): raise HTTPException(400,'Invalid or duplicate option')
+            for k in ('base','expected_stock','stock','expected_price','price'):
+                if type(c.get(k)) is not int: raise HTTPException(400,'Invalid integer')
+            if not 1<=c['base']<=999999990 or not all(0<=c[k]<=99999999 for k in ('stock','expected_stock')) or not all(-99999999<=c[k]<=99999999 for k in ('price','expected_price')): raise HTTPException(400,'Invalid amount')
+            if c['price']==c['expected_price'] and c['stock']==c['expected_stock']: raise HTTPException(400,'No change')
+            seen.add((p,i)); grouped[p].append(c)
+        if len(grouped)>3: raise HTTPException(400,'Too many category products')
+        def build(p,cs):
+            rows=read_one(p); current={r['id']:r for r in rows}; targets={r['id']:r['price'] for r in rows}; opts=[]; base=rows[0]['base']; origin=rows[0]['origin']; price_changed=False
+            for c in cs:
+                r=current.get(str(c['id']))
+                if not r or any(r[k]!=c[v] for k,v in [('origin','origin'),('label','label'),('base','base'),('enabled','enabled'),('price','expected_price'),('stock','expected_stock')]): raise HTTPException(409,'Option/base/price/stock changed. Refresh and review.')
+                item={'id':int(r['id'])}
+                if c['price']!=r['price']:
+                    low=base if base<2000 else (base+1)//2; high=base*2 if base<10000 else base*3//2
+                    if not low<=base+c['price']<=high or base+c['price']<10: raise HTTPException(400,'Option price outside allowed range')
+                    item['price']=c['price']; targets[r['id']]=c['price']; price_changed=True
+                if c['stock']!=r['stock']: item['stockQuantity']=c['stock']
+                opts.append(item)
+            if price_changed and 0 not in targets.values(): raise HTTPException(400,'At least one zero-price option is required')
+            payload={'optionInfo':{'optionCombinations':opts}}
+            if price_changed: payload['productSalePrice']={'salePrice':base}
+            return origin,payload
+        with lock:
+            for p,cs in grouped.items(): build(p,cs)
+            completed=[]
+            for p,cs in grouped.items():
+                try:
+                    origin,payload=build(p,cs)
+                    api('PUT',f'/v1/products/origin-products/{origin}/option-stock',payload)
+                    after={r['id']:r for r in read_one(p)}
+                    for c in cs:
+                        r=after.get(str(c['id']))
+                        if not r or any(r[k]!=c[k] for k in ('origin','label','base','enabled','price','stock')): raise HTTPException(409,'Write sent but verification differs; inspect actual seller-center stock/price')
+                    completed.append(p)
+                except HTTPException as e: raise HTTPException(e.status_code,f'Completed: {completed}; current product {p}, result uncertain. {e.detail}')
+            return {'ok':True,'sent':len(changes),'completed':completed}
+
     @app.post('/naver/market/options/structure-v2')
     def market_options_structure(body:dict, authorization:str=Header(default='')):
         auth(authorization)

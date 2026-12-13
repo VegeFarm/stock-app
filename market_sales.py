@@ -317,3 +317,78 @@ def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=Non
 def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
     # Preserve the stock-only interface for callers that do not need display reasons.
     return automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)[0]
+
+
+def fetch_auto_price_inputs(cfg, rows, matcher):
+    """Read all displayed normal SKUs (including sold-out), then verify relevant details."""
+    import market_pricing as mp
+    parents={}
+    for r in rows:
+        p=str(r['product']); base=integer(r.get('base'),'기본 판매가',1)
+        if p in parents and parents[p]!=base: raise ValueError('카테고리 기본 판매가 불일치')
+        parents[p]=base
+    if set(parents)!=set(cfg['categories'].values()): raise ValueError('카테고리 누락')
+    names={mp.norm(name) for r in rows for name,ok,_ in [market.market_match(r['label'],matcher)] if ok}
+    excluded=set(mp.validate(cfg.get('pricing',{}))['excluded'])
+    candidates={}; seen=set(); total=None
+    for page in range(1,101):
+        response=market.relay_call('/naver/products/search',{'body':{'page':page,'size':500,'orderType':'NO','productStatusTypes':['SALE','OUTOFSTOCK']}})
+        data=response.get('data',{}); content=data.get('contents'); pages=data.get('totalPages')
+        if not isinstance(content,list) or type(pages) is not int or pages<0 or pages>100: raise ValueError('일반상품 목록 페이지 응답 확인 필요')
+        if total is None: total=pages
+        if total!=pages: raise ValueError('조회 도중 상품목록 변경: 다시 불러오세요.')
+        if not content and page<pages: raise ValueError('일반상품 목록 조회 누락')
+        for parent in content:
+            for c in parent.get('channelProducts',[]):
+                if c.get('channelServiceType')!='STOREFARM': continue
+                p=str(c.get('channelProductNo','')); title=str(c.get('name','')).strip()
+                if not p.isdigit() or not title: raise ValueError('일반상품 번호/이름 확인 필요')
+                if p in seen: raise ValueError('일반상품 목록 중복: 다시 불러오세요.')
+                seen.add(p)
+                if p in parents or p in excluded or c.get('channelProductDisplayStatusType')!='ON' or c.get('statusType') not in ('SALE','OUTOFSTOCK'): continue
+                name,ok,_=market.market_match(title,matcher)
+                if ok and mp.norm(name) in names: candidates[p]=title
+        if page>=pages: break
+    else: raise ValueError('일반상품 조회 최대 페이지 초과')
+    normal=[]; ids=sorted(candidates)
+    for start in range(0,len(ids),8):
+        batch=ids[start:start+8]
+        response=market.relay_call('/naver/market/reference-products/read',{'products':batch})
+        detail=response.get('products',[])
+        if len(detail)!=len(batch) or {str(r['product']) for r in detail}!=set(batch): raise ValueError('기준 일반상품 상세 조회 누락')
+        for r in detail:
+            if r['title']!=candidates[str(r['product'])]: raise ValueError('일반상품 이름이 조회 중 변경되었습니다.')
+            if r.get('active') is not True: raise ValueError('일반상품 전시 상태가 조회 중 변경되었습니다. 다시 불러오세요.')
+            normal.append({k:r[k] for k in ('product','title','price','issue','stock')})
+    return sorted(normal,key=lambda r:r['product']),parents
+
+
+def combined_changes(rows,results,prices,stocks,force_zero=False):
+    """Same absolute targets and fail-closed states as export_price_stock."""
+    import market_pricing as mp
+    calc={option_identity(r):r for r in results}; source={option_identity(r):r for r in rows}
+    if len(source)!=len(rows) or len(calc)!=len(results) or set(source)!=set(calc): raise ValueError('옵션 계산 결과 불일치')
+    groups=defaultdict(list); changed_prices=set(); changes=[]
+    for k,r in source.items():
+        c=calc[k]; base=integer(r.get('base'),'기본 판매가',1)
+        if c['base']!=base or c['label']!=r['label']: raise ValueError('가격 계산 기준 불일치')
+        status=c['status']; extra=r['price']; stock=r['stock']
+        if status not in ('설정 확인 필요','판매 제한'):
+            if k in prices:
+                target=integer(prices[k],'적용 판매가'); low,high=mp.option_bounds(base)
+                if not low<=target<=high: raise ValueError('옵션가 허용 범위 초과')
+                extra=target-base
+            stock=integer(stocks.get(k,stock),'변경 재고')
+        if force_zero or status=='판매 제한': stock=0
+        groups[k[0]].append(extra)
+        if extra!=r['price']: changed_prices.add(k[0])
+        if extra!=r['price'] or stock!=r['stock']:
+            changes.append({'product':k[0],'id':k[1],'origin':str(r['origin']),'label':r['label'],'base':base,'enabled':r['enabled'],'expected_price':r['price'],'expected_stock':r['stock'],'price':extra,'stock':stock})
+    for p in changed_prices:
+        if 0 not in groups[p]: raise ValueError('카테고리 '+p+': 옵션가 0원인 상품이 최소 1개 필요합니다. 가격책정 규칙을 확인하세요.')
+    return changes
+
+
+def push_combined(changes):
+    if not changes: return {'ok':True,'sent':0}
+    return market.relay_call('/naver/market/options/price-stock',{'changes':changes})
