@@ -1,6 +1,9 @@
 """Bulk-stock allocation. All quantities are Decimal; no fractional option stock."""
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from math import gcd
+from functools import lru_cache
+from fractions import Fraction
 import json, os, tempfile
 import market
 import market_pricing as mp
@@ -123,26 +126,132 @@ def common_sizes(texts,fs):
     return 'g',out
 
 
+class Unrepresentable(ValueError):
+    """A non-negative remainder cannot be packed in the registered normal SKUs."""
+
+
+_REMAINDER_ERROR = '남은 물량을 일반상품 판매규격의 정수 수량으로 환산할 수 없습니다.'
+
+
+def _integer_scale(values):
+    """Convert finite Decimal quantities to exact integers on a common scale."""
+    fractions=[Fraction(D(v)) for v in values]
+    scale=1
+    for f in fractions:
+        scale=scale*f.denominator//gcd(scale,f.denominator)
+    return [f.numerator*(scale//f.denominator) for f in fractions]
+
+
+def _pack_exact(amount,sizes,preferred=None):
+    """Exact unbounded packing using all registered SKU sizes; largest first.
+
+    A gcd/congruence filter skips counts that cannot possibly fit the smaller
+    sizes. Equal-sized SKUs are represented once, preferring existing lots.
+    """
+    if amount<0: return None
+    target,*weights=_integer_scale([amount]+list(sizes))
+    if not weights or any(w<=0 for w in weights): raise ValueError('일반상품 판매규격 확인 필요')
+    preferred=preferred if preferred is not None else [0]*len(weights)
+    order=sorted(range(len(weights)),key=lambda i:(-weights[i],-preferred[i],i))
+    unique=[]; seen=set()
+    for i in order:
+        if weights[i] not in seen:
+            unique.append(i); seen.add(weights[i])
+    w=[weights[i] for i in unique]
+    suffix=[0]*(len(w)+1)
+    for i in range(len(w)-1,-1,-1): suffix[i]=gcd(w[i],suffix[i+1])
+
+    @lru_cache(maxsize=None)
+    def solve(i,remaining):
+        if remaining==0: return (0,)*(len(w)-i)
+        if i==len(w) or remaining<0 or remaining%suffix[i]: return None
+        size=w[i]
+        if i==len(w)-1:
+            return (remaining//size,) if remaining%size==0 else None
+        smaller_gcd=suffix[i+1]
+        divisor=gcd(size,smaller_gcd)
+        if remaining%divisor: return None
+        step=smaller_gcd//divisor
+        residue=0 if step==1 else ((remaining//divisor)*pow(size//divisor,-1,step))%step
+        maximum=remaining//size
+        maximum-= (maximum-residue)%step
+        for count in range(maximum,-1,-step):
+            tail=solve(i+1,remaining-count*size)
+            if tail is not None: return (count,)+tail
+        return None
+
+    counts=solve(0,target)
+    if counts is None: return None
+    # Keep existing lots of the same size on their original SKU whenever possible.
+    result=[D(0)]*len(weights)
+    for i,count in zip(unique,counts):
+        left=count
+        for j in order:
+            if weights[j]!=weights[i]: continue
+            keep=min(left,int(preferred[j])); result[j]=D(keep); left-=keep
+        result[i]+=D(left)
+    return result
+
+
 def redistribute(qtys,sizes,amount):
-    """Remove from smallest new-sale lots first; re-pack only removed lots' remainder."""
+    """Prefer original small-lot deduction; exact repack only if needed."""
+    amount=D(amount); sizes=[D(s) for s in sizes]; qtys=[D(q) for q in qtys]
     if amount<0: raise ValueError('음수 배분 불가')
-    new=[D(q) for q in qtys]
+    if not sizes or len(qtys)!=len(sizes) or any(s<=0 for s in sizes):
+        raise ValueError('일반상품 판매규격 확인 필요')
+    new=qtys.copy()
     if any(q<0 or q!=int(q) for q in new): raise ValueError('일반상품 증가량이 음수 또는 소수입니다.')
+    total=sum(q*s for q,s in zip(qtys,sizes))
+    if amount>total: raise ValueError('배분 가능 물량 부족')
     order=sorted(range(len(sizes)),key=lambda i:(sizes[i],i))
-    left=amount; spare=Decimal(0)
+    left=amount
     for i in order:
         if left<=0: break
         size=sizes[i]; take=min(int(new[i]),int((left/size).to_integral_value(rounding='ROUND_CEILING')))
         new[i]-=take; left-=take*size
     if left>0: raise ValueError('배분 가능 물량 부족')
     spare=-left
-    # Only split removed larger packs, not pre-existing stock. Exact representation required.
+    # Preserve the old result for every case where the existing greedy pack fits.
+    greedy=new.copy(); rest=spare
     for i in reversed(order):
-        n=int(spare//sizes[i]); new[i]+=n; spare-=n*sizes[i]
-    if spare: raise ValueError('남은 물량을 일반상품 판매규격의 정수 수량으로 환산할 수 없습니다.')
-    if sum(q*s for q,s in zip(qtys,sizes))-sum(q*s for q,s in zip(new,sizes))!=amount:
+        n=int(rest//sizes[i]); greedy[i]+=n; rest-=n*sizes[i]
+    if not rest:
+        new=greedy
+    else:
+        packed=_pack_exact(spare,sizes)
+        if packed is not None:
+            new=[q+n for q,n in zip(new,packed)]
+        else:
+            # Some non-nested denominations require regrouping the other *new*
+            # lots too. Existing sale stock is never changed by this repack.
+            new=_pack_exact(total-amount,sizes,qtys)
+            if new is None: raise Unrepresentable(_REMAINDER_ERROR)
+    if any(q<0 or q!=int(q) for q in new) or total-sum(q*s for q,s in zip(new,sizes))!=amount:
         raise ValueError('재고 보존 검증 실패')
     return new
+
+
+def downward_allocation(qtys,sizes,unit,maximum):
+    """Find the largest feasible option increment <= ratio/cap limit."""
+    unit=D(unit); sizes=[D(s) for s in sizes]; qtys=[D(q) for q in qtys]
+    limit=D(maximum)
+    if unit<=0 or not sizes or any(s<=0 for s in sizes) or len(qtys)!=len(sizes):
+        raise ValueError('판매규격 확인 필요')
+    if any(q<0 or q!=int(q) for q in qtys) or limit<0 or limit!=int(limit):
+        raise ValueError('일반상품 증가량/장보기 배분량 정수 확인 필요')
+    # A remainder must be a multiple of the gcd of all normal sizes. Skip
+    # mathematically impossible increments; never round up or exceed the cap.
+    *weights,option_weight=_integer_scale(sizes+[unit])
+    g=0
+    for w in weights: g=gcd(g,w)
+    step=g//gcd(g,option_weight)
+    n=int(limit)-int(limit)%step
+    while n>0:
+        try:
+            return n,redistribute(qtys,sizes,D(n)*unit)
+        except Unrepresentable:
+            n-=step
+    return 0,qtys.copy()
 
 
 def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
@@ -175,7 +284,10 @@ def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
             n=min(int(total*rate/100//unit),int(cap-stock))
             if n<=0:
                 notes.append(f'{name}: 배분 없음 (1개 미만)'); continue
-            after=redistribute(qtys,sizes,D(n)*unit)
+            requested=n
+            n,after=downward_allocation(qtys,sizes,unit,requested)
+            if n<=0:
+                notes.append(f'{name}: 배분 없음 (정수 환산 가능한 수량 없음, 일반상품 전체 반영)'); continue
             key=market.option_key(o)
             if key in increments: raise ValueError('장보기 옵션 중복 연결')
             for i,q in zip(rows,after):
@@ -183,7 +295,8 @@ def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
             increments[key]=n
             sale_unit,sale_qty=specs(o['label'])
             suffix=sale_unit if sale_unit!='g' and sale_qty==1 else '개'
-            notes.append(f'{name}: +{n}{suffix} ({int(stock)} → {int(stock)+n})')
+            adjusted=f' · 판매규격 맞춤 하향 조정 {requested} → {n}개' if n<requested else ''
+            notes.append(f'{name}: +{n}{suffix} ({int(stock)} → {int(stock)+n}){adjusted}')
         except (ValueError,KeyError,InvalidOperation,TypeError) as e:
             notes.append(f'⚠ {name}: 배분 제외 — {e}')
     return [r for r in changes if D(r['증감'])!=0],increments,notes
