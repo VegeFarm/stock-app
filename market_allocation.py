@@ -1,0 +1,276 @@
+"""Bulk-stock allocation. All quantities are Decimal; no fractional option stock."""
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+import json, os, tempfile
+import market
+import market_pricing as mp
+
+
+def D(v):
+    x=Decimal(str(v))
+    if not x.is_finite(): raise ValueError('유효한 수량이 아닙니다.')
+    return x
+
+
+def config_paths():
+    from config import APP_DATA_DIR
+    root=Path(os.environ.get('STOCKAPP_DATA_DIR') or str(Path(APP_DATA_DIR)/'stock_bulk'))
+    return root/'stock_config.json', root/'stock_config.bak.json'
+
+
+def read_bulk():
+    errors=[]
+    for p in config_paths():
+        try:
+            data=json.loads(p.read_text(encoding='utf-8'))
+            if not isinstance(data,dict) or not isinstance(data.get('products'),list): raise ValueError('상품목록 형식 오류')
+            return data
+        except FileNotFoundError: pass
+        except (ValueError,OSError) as e: errors.append(str(e))
+    if errors: raise ValueError('재고일괄변경 설정 읽기 실패: '+ '; '.join(errors))
+    return {'products':[]}
+
+
+def write_bulk(data):
+    p,b=config_paths(); p.parent.mkdir(parents=True,exist_ok=True)
+    if p.exists():
+        try:
+            old=p.read_text(encoding='utf-8'); json.loads(old); b.write_text(old,encoding='utf-8')
+        except (ValueError,OSError): pass
+    fd,tmp=tempfile.mkstemp(dir=p.parent,prefix='allocation_',suffix='.tmp')
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as f: json.dump(data,f,ensure_ascii=False,indent=2)
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+
+def identity(text,matcher):
+    d,ok,_=market.market_match(text,matcher)
+    return mp.norm(d) if ok else ''
+
+
+def groups(products,options,matcher):
+    """Resolve mapped identity first; otherwise longest literal keyword. Ties fail closed."""
+    out={p['name']:[] for p in products}
+    for o in options:
+        label,raw,_=market.option_fields(o['label']); mapped=identity(label,matcher)
+        candidates=[]
+        for p in products:
+            name=p['name']; kw=str(p.get('keyword') or name)
+            ids={identity(t,matcher) for t in (name,kw)}-{''}
+            exact=mp.norm(raw) in {mp.norm(name),mp.norm(kw)}
+            literal=max([len(mp.norm(t)) for t in (name,kw) if t and mp.norm(t) in mp.norm(raw)] or [0])
+            score=(2 if exact else 1 if mapped and mapped in ids else 0,literal)
+            if score!=(0,0): candidates.append((score,name))
+        if not candidates: continue
+        best=max(s for s,n in candidates); winners=[n for s,n in candidates if s==best]
+        if len(winners)==1: out[winners[0]].append(o)
+        else:
+            # Ambiguous option cannot be allocated to either product.
+            for n in winners: out[n].extend([o,o])
+    return out
+
+
+def binding(o): return [str(o['product']),str(o['id']),str(o['label'])]
+
+
+def eligible(cfg,mc,matcher):
+    g=groups(cfg['products'],mc['options'],matcher)
+    return {n:os[0] for n,os in g.items() if len(os)==1}
+
+
+def sync(cfg,mc,matcher):
+    """Disable rules when a previously linked option becomes absent/duplicated/changed."""
+    links=eligible(cfg,mc,matcher); changed=False
+    for p in cfg['products']:
+        r=p.get('allocation'); o=links.get(p['name'])
+        if isinstance(r,dict) and r.get('enabled') and (not o or r.get('binding')!=binding(o)):
+            r['enabled']=False; changed=True
+    return changed
+
+
+def context(a):
+    if not a: raise ValueError('장보기 상품명/판매단위 규칙 연결 필요')
+    matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
+    expression,sale,errors=a['read_total_unit_rules'](a['load_rules_text']())
+    return matcher,expression,sale,errors
+
+
+def factors(p,o,ctx):
+    matcher,expression,sale,errors=ctx
+    label=o['label']; display,ok,_=market.market_match(label,matcher)
+    names=[display] if ok else []
+    names += [p['name'],str(p.get('keyword') or p['name'])]
+    chosen=next((n for n in names if n in expression or n in sale),names[0])
+    return mp.conversion_factors(chosen,expression,sale,errors)
+
+
+def specs(text):
+    u,q,ranged=mp.sale_spec(text)
+    if ranged: raise ValueError('범위 판매규격은 자동배분 불가: '+text)
+    return u,D(q)
+
+
+def common_sizes(texts,fs):
+    pairs=[specs(t) for t in texts]
+    if len({u for u,q in pairs})==1: return pairs[0][0],[q for u,q in pairs]
+    out=[]
+    for u,q in pairs:
+        if u=='g': out.append(q)
+        elif u in fs: out.append(q*fs[u])
+        else: raise ValueError(f'판매 단위 환산 규칙 필요: {u}')
+    return 'g',out
+
+
+def redistribute(qtys,sizes,amount):
+    """Remove from smallest new-sale lots first; re-pack only removed lots' remainder."""
+    if amount<0: raise ValueError('음수 배분 불가')
+    new=[D(q) for q in qtys]
+    if any(q<0 or q!=int(q) for q in new): raise ValueError('일반상품 증가량이 음수 또는 소수입니다.')
+    order=sorted(range(len(sizes)),key=lambda i:(sizes[i],i))
+    left=amount; spare=Decimal(0)
+    for i in order:
+        if left<=0: break
+        size=sizes[i]; take=min(int(new[i]),int((left/size).to_integral_value(rounding='ROUND_CEILING')))
+        new[i]-=take; left-=take*size
+    if left>0: raise ValueError('배분 가능 물량 부족')
+    spare=-left
+    # Only split removed larger packs, not pre-existing stock. Exact representation required.
+    for i in reversed(order):
+        n=int(spare//sizes[i]); new[i]+=n; spare-=n*sizes[i]
+    if spare: raise ValueError('남은 물량을 일반상품 판매규격의 정수 수량으로 환산할 수 없습니다.')
+    if sum(q*s for q,s in zip(qtys,sizes))-sum(q*s for q,s in zip(new,sizes))!=amount:
+        raise ValueError('재고 보존 검증 실패')
+    return new
+
+
+def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
+    """Change only new normal-stock deltas. Returns copied rows, option increments and notices."""
+    changes=[dict(r) for r in changes]; increments={}; notes=[]
+    matcher=ctx[0]; saved=eligible(cfg,mc,matcher); live=groups(cfg['products'],options,matcher)
+    for p in cfg['products']:
+        name=p['name']; r=p.get('allocation') or {}
+        if not r.get('enabled') or not inputs.get(name): continue
+        try:
+            o=saved.get(name); matches=live.get(name,[])
+            if not o or len(matches)!=1 or binding(o)!=binding(matches[0]) or r.get('binding')!=binding(o): raise ValueError('장보기 옵션 미매칭/중복/변경 — 규칙 재확인')
+            o=matches[0]
+            if not o.get('enabled'): raise ValueError('장보기 옵션 사용 OFF')
+            rate=D(r['rate']); cap=D(r['cap']); stock=D(o['stock'])
+            if not 0<=rate<=100 or cap<0 or cap!=int(cap) or stock<0 or stock!=int(stock): raise ValueError('배분 비율/최대 재고/현재 재고 오류')
+            if stock>=cap or rate==0:
+                notes.append(f'{name}: 배분 없음 (최대 재고 또는 0%)'); continue
+            if D(inputs[name])<=0: continue
+            if name in missing: raise ValueError('MAP 미등록 입력값 또는 일반상품 규칙 매칭 누락/중복')
+            # Existing matches may include multiple source bases. Never alter those ambiguously.
+            rows=[i for i,c in enumerate(changes) if name in c.get('원천상품','').split(', ')]
+            if not rows: raise ValueError('일반상품 규칙 매칭 없음')
+            if any(changes[i]['원천상품']!=name for i in rows): raise ValueError('일반상품 중복 매칭')
+            qtys=[D(changes[i]['증감']) for i in rows]
+            if any(q<0 or q!=int(q) for q in qtys): raise ValueError('일반상품 증가량 정수 확인 필요')
+            # Include matched zero-delta rows for repacking into a registered small SKU.
+            _,sizes=common_sizes([changes[i]['상품명'] for i in rows]+[o['label']],factors(p,o,ctx))
+            unit=sizes.pop(); total=sum(q*s for q,s in zip(qtys,sizes))
+            n=min(int(total*rate/100//unit),int(cap-stock))
+            if n<=0:
+                notes.append(f'{name}: 배분 없음 (1개 미만)'); continue
+            after=redistribute(qtys,sizes,D(n)*unit)
+            key=market.option_key(o)
+            if key in increments: raise ValueError('장보기 옵션 중복 연결')
+            for i,q in zip(rows,after):
+                changes[i]['증감']=int(q); changes[i]['최종재고']=float(D(changes[i]['기존재고'])+q)
+            increments[key]=n
+            sale_unit,sale_qty=specs(o['label'])
+            suffix=sale_unit if sale_unit!='g' and sale_qty==1 else '개'
+            notes.append(f'{name}: +{n}{suffix} ({int(stock)} → {int(stock)+n})')
+        except (ValueError,KeyError,InvalidOperation,TypeError) as e:
+            notes.append(f'⚠ {name}: 배분 제외 — {e}')
+    return [r for r in changes if D(r['증감'])!=0],increments,notes
+
+
+def combined_display(cfg,normal,options,ctx,normal_rows=None):
+    """Preserve existing normal display unit; add market quantity in that unit where possible."""
+    import re
+    out=dict(normal); g=groups(cfg['products'],options,ctx[0]); warnings=[]
+    for p in cfg['products']:
+        name=p['name']; opts=g.get(name,[])
+        if not opts: continue
+        try:
+            keys=[market.option_key(o) for o in opts]
+            if len(keys)!=len(set(keys)): raise ValueError('옵션 연결 모호')
+            opts=[o for o in opts if int(o['stock'])>0]
+            if not opts: continue
+            raw=out.get(name,'0'); m=re.fullmatch(r'(\d+(?:\.\d+)?)(.*)',raw)
+            if not m: raise ValueError('일반 재고 단위 확인 필요')
+            q=D(m[1]); u=m[2]; fs=factors(p,opts[0],ctx)
+            pairs=[specs(o['label']) for o in opts]
+            if normal_rows is not None:
+                # Follow the original bulk rule scopes, but use a common unit for mixed normal SKUs.
+                kw=str(p.get('keyword') or name)
+                rules=cfg.get('rules',{}).get(name,[])
+                normal_specs=[]
+                for row in normal_rows:
+                    title=str(row.get('name',''))
+                    matches=[(len(str(x.get('keyword',''))),x.get('keyword','')) for x in rules if x.get('keyword') and ((kw in x['keyword'] and x['keyword'] in title) or (kw in title and x['keyword'] in title))]
+                    owners=[str(v.get('keyword') or v['name']) for v in cfg['products'] if str(v.get('keyword') or v['name']) in title]
+                    if kw not in title or (owners and len(kw)<max(map(len,owners))) or (rules and not matches): continue
+                    stock=D(row['stockQuantity'])
+                    if stock==0: continue
+                    try: v,n=specs(title)
+                    except ValueError:
+                        if not matches: raise
+                        v,n=specs(max(matches)[1])
+                    normal_specs.append((v,n,stock))
+                if normal_specs:
+                    u=u or normal_specs[0][0]
+                    def grams(v):
+                        if v=='g': return D(1)
+                        if v=='kg': return D(1000)
+                        if v not in fs: raise ValueError(f'{v} 판매 단위 환산 규칙 필요')
+                        return fs[v]
+                    q=sum((n*stock*(D(1) if v==u else grams(v)/grams(u)) for v,n,stock in normal_specs),D(0))
+                elif q!=0: raise ValueError('일반 재고 매칭 확인 필요')
+            if not u and q==0: u='kg' if pairs[0][0]=='g' else pairs[0][0]
+            if not u: raise ValueError('일반 재고 단위 확인 필요')
+            def gram(unit):
+                if unit=='kg': return D(1000)
+                if unit=='g': return D(1)
+                if unit not in fs: raise ValueError(f'{unit} 판매 단위 환산 규칙 필요')
+                return fs[unit]
+            for o,(v,n) in zip(opts,pairs):
+                q+=D(o['stock'])*n*(D(1) if u==v else gram(v)/gram(u))
+            s=format(q.quantize(D('0.001')),'f').rstrip('0').rstrip('.')
+            out[name]=(s or '0')+u
+        except (ValueError,KeyError,InvalidOperation,TypeError) as e:
+            out[name]=out.get(name,'0')+' (장보기 합산 확인 필요)'; warnings.append(f'{name}: {e}')
+    return out,warnings
+
+
+def render(cfg,a):
+    import streamlit as st
+    import pandas as pd
+    from stock import _bulk_ordered_names
+    bulk=read_bulk(); matcher=context(a)[0]; links=eligible(bulk,cfg,matcher)
+    st.caption('재고일괄변경 상품목록·순서 자동 연동 · 중복/미등록 장보기 상품 제외 · 최대 재고는 장보기 옵션 개수 기준')
+    names=_bulk_ordered_names(bulk); products={p['name']:p for p in bulk['products']}
+    rows=[]
+    for i,n in enumerate(names,1):
+        if n not in links: continue
+        r=products[n].get('allocation') or {}; o=links[n]
+        rows.append({'번호':i,'상품명':n,'장보기 옵션':o['label'],'사용':bool(r.get('enabled') and r.get('binding')==binding(o)),'배분 비율(%)':float(r.get('rate',20)),'최대 재고':int(r.get('cap',20))})
+    if not rows: st.info('자동배분 가능한 상품이 없습니다. 재고일괄변경 및 장보기 상품목록을 먼저 저장하세요.'); return
+    with st.form('market_allocation_form'):
+        edited=st.data_editor(pd.DataFrame(rows),hide_index=True,use_container_width=True,disabled=['번호','상품명','장보기 옵션'],column_config={'사용':st.column_config.CheckboxColumn('사용'),'배분 비율(%)':st.column_config.NumberColumn('배분 비율(%)',min_value=0,max_value=100,step=1),'최대 재고':st.column_config.NumberColumn('최대 재고',min_value=0,max_value=99999999,step=1,format='%d')},key='market_allocation_editor')
+        save=st.form_submit_button('💾 자동배분 규칙 저장',use_container_width=True,type='primary')
+    if save:
+        latest=read_bulk(); mc=market.load_config(); current=eligible(latest,mc,matcher)
+        if latest!=bulk or {n:binding(o) for n,o in current.items()}!={n:binding(o) for n,o in links.items()}: raise ValueError('상품목록/설정이 변경되었습니다. 다시 확인하세요.')
+        edited=edited.set_index('상품명')
+        for p in latest['products']:
+            n=p['name']
+            if n not in current: continue
+            row=edited.loc[n]; rate=D(row['배분 비율(%)']); cap=D(row['최대 재고'])
+            if not 0<=rate<=100 or not 0<=cap<=99999999 or cap!=int(cap): raise ValueError('배분 설정값 확인 필요')
+            p['allocation']={'enabled':bool(row['사용']),'rate':float(rate),'cap':int(cap),'binding':binding(current[n])}
+        write_bulk(latest); st.success('자동배분 규칙 저장 완료'); st.rerun()

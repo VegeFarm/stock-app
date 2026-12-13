@@ -66,6 +66,7 @@ MARKET_PAGES = [
     ('📦 판매상품 관리', '판매상품 관리'),
     ('💰 가격책정 규칙', '가격책정 규칙'),
     ('📋 상품목록 관리', '상품목록 관리'),
+    ('⚙️ 자동배분 규칙', '자동배분 규칙'),
     ('📁 설정 백업/복원', '설정 백업/복원'),
 ]
 
@@ -82,7 +83,7 @@ def render_market_navigation():
         st.session_state.pop('market_nav_radio', None)
     if current not in names:
         current = '주문 출력'
-    numbers = '①②③④⑤'
+    numbers = '①②③④⑤⑥'
     st.sidebar.title('메뉴')
     with st.sidebar.expander('📂 펼쳐보기', expanded=False):
         selected = st.radio(
@@ -103,9 +104,16 @@ def render_market_page(app):
         render_outputs(app); return
     try:
         cfg=market.load_config()
+        import market_allocation as allocation
+        try:
+            bulk=allocation.read_bulk()
+            if allocation.sync(bulk,cfg,_catalog(cfg,app)[1]): allocation.write_bulk(bulk)
+        except Exception as exc:
+            st.warning(f"자동배분 설정 동기화 확인 필요: {exc}")
         if page=='상품목록 관리': render_categories(cfg,app)
         elif page=='판매상품 관리': render_stock(cfg,app)
         elif page=='가격책정 규칙': render_pricing(cfg,app)
+        elif page=='자동배분 규칙': allocation.render(cfg,app)
         else: render_backup(cfg)
     except Exception as e:
         st.error(str(e))
@@ -1186,7 +1194,7 @@ def render_stock(cfg,a):
             st.session_state.pop('market_live_stock',None)
 
 def render_backup(cfg):
-    st.caption('Render 영구 저장소의 장보기 설정만 백업합니다. 이전 백업을 복원해도 삭제된 재고 관련 규칙은 적용되지 않습니다.')
+    st.caption('Render 영구 저장소의 장보기 설정만 백업합니다. 자동배분 규칙은 재고일괄변경의 설정(JSON) 백업에 포함됩니다.')
     st.download_button('장보기 설정 백업',json.dumps(cfg,ensure_ascii=False,indent=2).encode(),'market_v1.json','application/json')
     f=st.file_uploader('장보기 설정 복원',type=['json'],key='market_backup_upload')
     if f and st.button('복원 적용'):

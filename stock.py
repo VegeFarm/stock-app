@@ -59,7 +59,9 @@ def _bulk_reorder_draft(df, names):
             for n in names if n in values}
 
 
-def render_bulk_stock_page():
+def render_bulk_stock_page(app_context=None):
+    import market
+    import market_allocation as alloc
     import io
     import json
     import os
@@ -811,17 +813,33 @@ def render_bulk_stock_page():
 
 
 
+    def allocation_context():
+        return alloc.context(app_context)
+
+    def has_allocation(cfg, inputs):
+        return any((p.get("allocation") or {}).get("enabled") and inputs.get(p["name"]) for p in cfg["products"])
+
+    def allocation_plan(cfg, mc, options, changes, inputs, df_missing):
+        missing = set(df_missing.get("기준상품", []))
+        actions, _ = build_actions(cfg, inputs)
+        for action in actions:
+            if action['delta'] == 0: continue
+            hits=[c for c in changes if all(t in c['상품명'] for t in action['match_tokens'])]
+            if len(hits)!=1: missing.update(action['bases'])
+        return alloc.plan(cfg, mc, options, changes, inputs, allocation_context(), missing)
+
     def update_workbook_bytes(
         xlsx_bytes: bytes,
         cfg: Dict[str, Any],
         inputs: Dict[str, float],
-    ) -> Tuple[bytes, pd.DataFrame, pd.DataFrame, bytes]:
+    ) -> Tuple[bytes, pd.DataFrame, pd.DataFrame, bytes, List[str]]:
         """
         Returns:
           - updated workbook bytes
           - df_changes (summary)
           - df_missing (map missing table)
           - changed_rows_only workbook bytes (header + changed rows)
+          - allocation notes
         """
         inv_col = cfg.get("inventory_column", "재고수량")
         name_col = cfg.get("name_column", "상품명")
@@ -837,10 +855,16 @@ def render_bulk_stock_page():
             toks = a.get("match_tokens") or []
             return bool(toks) and all((t in name_str) for t in toks)
 
+        mc = market.load_config()
+        active = has_allocation(cfg, inputs)
+        options, excluded = (market.excel_options(ws, header_row, mc) if active else ([], set()))
+        headers = {str(c.value).strip(): c.column for c in ws[header_row] if c.value is not None}
         changes = []
         changed_row_indices: List[int] = []
 
         for r in range(header_row + 1, ws.max_row + 1):
+            if r in excluded or (headers.get('상품번호') and str(ws.cell(r,headers['상품번호']).value).strip() in mc['categories'].values()) or (headers.get('옵션명') and market.is_market(ws.cell(r,headers['옵션명']).value)):
+                continue
             name_val = ws.cell(r, name_idx).value
             if name_val is None or str(name_val).strip() == "":
                 continue
@@ -858,15 +882,13 @@ def render_bulk_stock_page():
                 continue
 
             delta = sum(float(m["delta"]) for m in matched)
-            if abs(delta) < 1e-12:
-                continue
 
             old = to_number(ws.cell(r, inv_idx).value)
             new = old + delta
-            ws.cell(r, inv_idx).value = new
+
 
             # record changed row index (to keep same format, we will delete other rows later)
-            changed_row_indices.append(r)
+
 
             changes.append({
                 "행번호": r,
@@ -878,6 +900,17 @@ def render_bulk_stock_page():
                 "원천상품": ", ".join(sorted({b for m in matched for b in m.get("bases", [])})),
             })
 
+        notes = []
+        if active:
+            changes, increments, notes = allocation_plan(cfg, mc, options, changes, inputs, df_missing)
+        else:
+            changes = [c for c in changes if c['증감'] != 0]; increments = {}
+        for c in changes:
+            ws.cell(c['행번호'], inv_idx).value = c['최종재고']
+            changed_row_indices.append(c['행번호'])
+        option_changes = market.apply_excel_option_deltas(ws, options, increments)
+        changes.extend(option_changes)
+        changed_row_indices.extend(c['행번호'] for c in option_changes)
         # Embed current config into output Excel (portable persistence)
         embed_config_into_workbook(wb, cfg)
 
@@ -902,7 +935,7 @@ def render_bulk_stock_page():
         out2.seek(0)
         changed_rows_bytes = out2.getvalue()
 
-        return updated_bytes, pd.DataFrame(changes), df_missing, changed_rows_bytes
+        return updated_bytes, pd.DataFrame(changes), df_missing, changed_rows_bytes, notes
 
 
     # ============================
@@ -1248,7 +1281,7 @@ def render_bulk_stock_page():
             return {"sent": 0, "response": {"message": "변경 대상 없음"}, "payload": payload}
         data = _relay_request("/naver/stock/update", json_body=payload)
         try:
-            sent_count = int(data.get("sent_count") or len(payload.get("items") or []))
+            sent_count = int(data.get("sent_count", len(payload.get("items") or [])))
         except Exception:
             sent_count = len(payload.get("items") or [])
         return {"sent": sent_count, "response": data.get("data") or data, "payload": payload, "relay": data}
@@ -1397,7 +1430,7 @@ def render_bulk_stock_page():
             reason_text = "중지"
         return f"[자동 실행 중지]\n사유: {reason_text}"
 
-    def apply_actions_to_products_df(df_products: pd.DataFrame, cfg: Dict[str, Any], inputs: Dict[str, float]) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    def apply_actions_to_products_df(df_products: pd.DataFrame, cfg: Dict[str, Any], inputs: Dict[str, float], include_zero=False) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         actions, df_missing = build_actions(cfg, inputs)
         df_work = df_products.copy() if isinstance(df_products, pd.DataFrame) else pd.DataFrame()
         if df_work.empty:
@@ -1415,7 +1448,7 @@ def render_bulk_stock_page():
             if not matched:
                 continue
             delta = sum(float(m.get("delta") or 0) for m in matched)
-            if abs(delta) < 1e-12:
+            if abs(delta) < 1e-12 and not include_zero:
                 continue
             before_qty = float(row.get("stockQuantity") or 0)
             after_qty = before_qty + delta
@@ -1432,6 +1465,57 @@ def render_bulk_stock_page():
             })
         return df_work, pd.DataFrame(changes), df_missing
 
+    def live_snapshot(cfg):
+        mc = market.load_config()
+        options = market.fetch_live_options(mc) if mc['categories'] else []
+        df = fetch_naver_products_df()
+        origins = {str(o.get('origin')) for o in options}
+        df = df[~df['originProductNo'].astype(str).isin(origins) & ~df['channelProductNo'].astype(str).isin(mc['categories'].values()) & ~df['name'].str.replace(' ', '', regex=False).str.contains('천원의장보기', regex=False)].copy()
+        # One stock value per origin product, never double count channels.
+        df = df.drop_duplicates(subset=['originProductNo']).reset_index(drop=True)
+        return mc, options, df
+
+    def live_plan(cfg, inputs):
+        mc, options, df = live_snapshot(cfg)
+        active = has_allocation(cfg, inputs)
+        _, changes, missing = apply_actions_to_products_df(df, cfg, inputs, include_zero=active)
+        notes=[]; increments={}
+        if active:
+            rows,increments,notes = allocation_plan(cfg, mc, options, changes.to_dict('records'), inputs, missing)
+            changes=pd.DataFrame(rows)
+        return options, changes, missing, increments, notes
+
+    def plan_signature(plan):
+        options,changes,missing,inc,notes=plan
+        rows=sorted((str(c['originProductNo']), str(c['증감'])) for c in changes.to_dict('records'))
+        return [rows, sorted((list(k),v) for k,v in inc.items()), notes, missing.to_dict('records')]
+
+    def confirmation_with_allocation(names, inputs, plan):
+        text=build_confirmation_message(names,inputs)
+        notes=plan[-1]
+        if notes:
+            text=text.replace("\n\n맞으면", "\n\n[천원의 장보기 배분 예정]\n"+"\n".join(notes)+"\n\n맞으면",1)
+        return text
+
+    def commit_live_plan(plan):
+        options,changes,missing,inc,notes=plan
+        positive=changes[changes['증감'].astype(float)>0].copy() if not changes.empty else changes
+        # Separate APIs: general first, so a partial failure cannot allocate the same incoming units twice.
+        try:
+            api=push_stock_updates(positive)
+            if api.get('sent')!=len(positive) or (api.get('relay') or {}).get('ok') is False:
+                raise RuntimeError('일반상품 전송 건수/응답 불일치')
+        except Exception as e:
+            raise RuntimeError(f'일반상품 반영 결과 확인 필요. 장보기 미전송. 전체 재실행 금지: {e}') from e
+        try:
+            result=market.push_live_options(options,increments=inc)
+            if result.get('sent')!=len(inc): raise RuntimeError('장보기 전송 건수 불일치')
+        except Exception as e:
+            raise RuntimeError(f'일반상품 {api.get("sent",0)}건 전송 후 장보기 반영 결과 확인 필요. 전체 재실행 금지: {e}') from e
+        text=summarize_auto_result(api.get('sent',0),changes,missing,api)
+        if notes: text+='\n\n[천원의 장보기 배분 완료]\n'+'\n'.join(notes)+f'\n옵션 전송 {result.get("sent",0)}건'
+        return text
+
     # ============================
     # UI
     # ============================
@@ -1442,6 +1526,11 @@ def render_bulk_stock_page():
         cfg["products"] = DEFAULT_PRODUCTS.copy()
         save_config(cfg)
 
+    if app_context and any(p.get('allocation') for p in cfg['products']):
+        try:
+            if alloc.sync(cfg,market.load_config(),allocation_context()[0]): save_config(cfg)
+        except Exception as e:
+            st.warning(f'자동배분 규칙 동기화 확인 필요: {e}')
     st.title("🧰 재고일괄변경")
 
     # ============================
@@ -1742,7 +1831,7 @@ def render_bulk_stock_page():
                             st.session_state.last_apply_result = None
                         else:
                             try:
-                                updated_bytes, df_changes, df_missing, changed_rows_bytes = update_workbook_bytes(
+                                updated_bytes, df_changes, df_missing, changed_rows_bytes, allocation_notes = update_workbook_bytes(
                                     uploaded_bytes, cfg, inputs
                                 )
                             except Exception as e:
@@ -1758,6 +1847,7 @@ def render_bulk_stock_page():
                                     "changed_rows_bytes": changed_rows_bytes,
                                     "df_changes": df_changes,
                                     "df_missing": df_missing,
+                                    "allocation_notes": allocation_notes,
                                     "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 }
 
@@ -1778,6 +1868,9 @@ def render_bulk_stock_page():
 
                         df_changes = _last.get("df_changes")
                         df_missing = _last.get("df_missing")
+                        if _last.get("allocation_notes"):
+                            st.text("[천원의 장보기 배분 결과]\n" + "\n".join(_last["allocation_notes"]))
+                            st.caption("엑셀 생성 시점의 재고 기준입니다. 최신 수정양식으로 적용하고 중복 업로드하지 마세요.")
 
                         if isinstance(df_changes, pd.DataFrame):
                             if df_changes.empty:
@@ -1839,8 +1932,10 @@ def render_bulk_stock_page():
                     st.session_state.bulk_auto_state = auto_state
                 else:
                     try:
-                        df_products = fetch_naver_products_df()
+                        mc, options, df_products = live_snapshot(cfg)
                         stock_map = compute_stock_display_map_from_df(df_products, cfg)
+                        if options:
+                            stock_map, stock_warnings = alloc.combined_display(cfg, stock_map, options, allocation_context(), df_products.to_dict("records"))
                         current_names = _bulk_ordered_names(cfg)
                         base_update_id = _get_latest_update_id()
                         message_text = build_current_stock_message(current_names, stock_map)
@@ -1960,16 +2055,26 @@ def render_bulk_stock_page():
                         if status == "waiting_confirm" and is_confirm_message(text_msg):
                             inputs = auto_state.get("pending_inputs") or {}
                             auto_state["reply_text"] = text_msg
+                            if _bulk_ordered_names(cfg)!=names:
+                                raise ValueError('상품목록 또는 순서가 변경되었습니다. 자동 실행을 다시 시작하세요.')
+                            plan = live_plan(cfg, inputs)
+                            if plan_signature(plan)!=auto_state.get('plan_signature'):
+                                confirm_text = confirmation_with_allocation(names,inputs,plan)
+                                auto_state['plan_signature']=plan_signature(plan)
+                                auto_state['confirm_text']=confirm_text
+                                st.session_state.bulk_auto_state=auto_state
+                                telegram_send_message('재고/배분 정보가 변경되었습니다. 다시 확인해 주세요.\n'+confirm_text)
+                                st.rerun()
                             memo_text = build_auto_memo_text(names, inputs)
                             auto_state["memo_text"] = memo_text
+                            # Persist terminal in-progress state before sending any writes; never retry automatically.
+                            auto_state['polling']=False
+                            auto_state['status']='error'
+                            auto_state['error']='재고 반영 진행 중 또는 결과 미확인 — 실제 재고 확인 전 재실행 금지'
+                            st.session_state.bulk_auto_state=auto_state
                             telegram_send_message(memo_text)
-                            df_products = pd.DataFrame(auto_state.get("products_records") or [])
-                            _updated_df, df_changes, df_missing = apply_actions_to_products_df(df_products, cfg, inputs)
-                            df_to_push = df_changes.copy() if isinstance(df_changes, pd.DataFrame) else pd.DataFrame()
-                            if not df_to_push.empty and "증감" in df_to_push.columns:
-                                df_to_push = df_to_push[df_to_push["증감"].astype(float) > 0].copy()
-                            api_result = push_stock_updates(df_to_push)
-                            summary_text = summarize_auto_result(api_result.get("sent", 0), df_changes, df_missing, api_result)
+                            summary_text = commit_live_plan(plan)
+                            auto_state['error']=''
                             auto_state["summary_text"] = summary_text
                             auto_state["status"] = "done"
                             auto_state["polling"] = False
@@ -1980,7 +2085,11 @@ def render_bulk_stock_page():
                         ok, parsed_reply, err_text = parse_first_reply_message(text_msg, len(names))
                         if ok:
                             inputs = build_auto_inputs(names, parsed_reply)
-                            confirm_text = build_confirmation_message(names, inputs)
+                            if _bulk_ordered_names(cfg)!=names:
+                                raise ValueError('상품목록 또는 순서가 변경되었습니다. 자동 실행을 다시 시작하세요.')
+                            plan=live_plan(cfg,inputs)
+                            confirm_text=confirmation_with_allocation(names,inputs,plan)
+                            auto_state['plan_signature']=plan_signature(plan)
                             auto_state["reply_text"] = text_msg
                             auto_state["pending_inputs"] = inputs
                             auto_state["confirm_text"] = confirm_text
@@ -2009,62 +2118,6 @@ def render_bulk_stock_page():
                         pass
                     st.rerun()
 
-            auto_state = st.session_state.get("bulk_auto_state") or {}
-            status = auto_state.get("status", "idle")
-            poll_active = bool(auto_state.get("polling"))
-
-            if poll_active and status == "waiting_reply":
-                try:
-                    updates = telegram_get_updates(offset=int(auto_state.get("base_update_id", 0)) + 1)
-                    valid_update = None
-                    for upd in updates:
-                        try:
-                            update_id = int(upd.get("update_id") or 0)
-                        except Exception:
-                            continue
-                        msg = upd.get("message") or upd.get("edited_message") or {}
-                        chat = msg.get("chat") or {}
-                        if str(chat.get("id") or "") != str(TELEGRAM_CHAT_ID):
-                            continue
-                        if int(msg.get("date") or 0) < int(auto_state.get("sent_at") or 0):
-                            continue
-                        text_msg = str(msg.get("text") or "").strip()
-                        ok, parsed_reply, _err = parse_first_reply_message(text_msg, len(auto_state.get("names") or []))
-                        if ok:
-                            valid_update = (update_id, text_msg, parsed_reply)
-                            break
-                    auto_state["last_check_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    if valid_update is not None:
-                        update_id, reply_text, parsed_reply = valid_update
-                        auto_state["reply_text"] = reply_text
-                        auto_state["processed_update_id"] = update_id
-                        names = auto_state.get("names") or []
-                        inputs = build_auto_inputs(names, parsed_reply)
-                        memo_text = build_auto_memo_text(names, inputs)
-                        auto_state["memo_text"] = memo_text
-                        telegram_send_message(memo_text)
-                        df_products = pd.DataFrame(auto_state.get("products_records") or [])
-                        _updated_df, df_changes, df_missing = apply_actions_to_products_df(df_products, cfg, inputs)
-                        df_to_push = df_changes.copy() if isinstance(df_changes, pd.DataFrame) else pd.DataFrame()
-                        if not df_to_push.empty:
-                            df_to_push = df_to_push[df_to_push["증감"].astype(float) > 0].copy()
-                        api_result = push_stock_updates(df_to_push)
-                        summary_text = summarize_auto_result(api_result.get("sent", 0), df_changes, df_missing, api_result)
-                        auto_state["summary_text"] = summary_text
-                        auto_state["status"] = "done"
-                        auto_state["polling"] = False
-                        st.session_state.bulk_auto_state = auto_state
-                        telegram_send_message(summary_text)
-                        st.rerun()
-                    st.session_state.bulk_auto_state = auto_state
-                    time.sleep(TELEGRAM_AUTO_POLL_SECONDS)
-                    st.rerun()
-                except Exception as e:
-                    auto_state["status"] = "error"
-                    auto_state["polling"] = False
-                    auto_state["error"] = str(e)
-                    st.session_state.bulk_auto_state = auto_state
-                    st.rerun()
     elif page.startswith("②"):
         st.subheader("상품목록 추가/삭제/수정")
 
@@ -2080,7 +2133,8 @@ def render_bulk_stock_page():
                 df_prod_raw[_c] = ""
 
         # ✅ 컬럼 순서: 키워드(패턴) -> 표시될 상품명
-        df_prod = df_prod_raw[["keyword", "name"]].rename(
+        df_prod_raw['_row_id'] = [str(i) for i in range(len(df_prod_raw))] if prod_list else []
+        df_prod = df_prod_raw[["keyword", "name", "_row_id"]].rename(
             columns={
                 "keyword": "실제 상품명(패턴)",
                 "name": "표시될 상품명",
@@ -2093,10 +2147,12 @@ def render_bulk_stock_page():
         with st.form("prod_form", clear_on_submit=False):
             df_prod_edit = st.data_editor(
                 df_prod,
-                key="bulk_prod_editor",
+                key="bulk_prod_editor_"+hashlib.md5(json.dumps(prod_list,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:12],
                 use_container_width=True,
                 num_rows="dynamic",
+                disabled=["_row_id"],
                 column_config={
+                    "_row_id": None,
                     "실제 상품명(패턴)": st.column_config.TextColumn("실제 상품명(패턴)"),
                     "표시될 상품명": st.column_config.TextColumn("표시될 상품명"),
                 },
@@ -2105,13 +2161,24 @@ def render_bulk_stock_page():
 
         if save_prod:
             cleaned = []
+            renamed = {}
+            seen_names=set()
             for _, r in df_prod_edit.iterrows():
                 name = str(r.get("표시될 상품명", "")).strip()
                 if not name:
                     continue
                 kw = str(r.get("실제 상품명(패턴)", "")).strip() or name
-                cleaned.append({"name": name, "keyword": kw})
+                if name in seen_names:
+                    st.error('상품명은 중복될 수 없습니다: '+name); st.stop()
+                seen_names.add(name)
+                row_id=str(r.get('_row_id',''))
+                prior=prod_list[int(row_id)] if row_id.isdigit() and int(row_id)<len(prod_list) else {}
+                if prior: renamed[prior['name']]=name
+                cleaned.append({**prior, "name": name, "keyword": kw})
 
+            cfg['product_order']=[renamed.get(n,n) for n in _bulk_ordered_names(cfg) if n in renamed]
+            cfg['rules']={renamed[k]:v for k,v in cfg.get('rules',{}).items() if k in renamed}
+            cfg['ref_qty']={renamed[k]:v for k,v in cfg.get('ref_qty',{}).items() if k in renamed}
             cfg["products"] = cleaned
             # Prune deleted names and append new names without altering matching order.
             cfg["product_order"] = _bulk_ordered_names(cfg)

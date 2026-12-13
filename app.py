@@ -4432,7 +4432,7 @@ elif page == "reship":
     render_reship_page()
 elif page == "bulk_stock":
     from stock import render_bulk_stock_page
-    render_bulk_stock_page()
+    render_bulk_stock_page(globals())
 elif page == "market":
     from market_ui import render_market_page
     render_market_page(globals())
