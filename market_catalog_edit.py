@@ -66,6 +66,14 @@ def save_template(data,cfg):
         if os.path.exists(name): os.unlink(name)
 
 
+def invalidate_template():
+    """Archive stale edit workbook before an automatic price/stock write."""
+    p=_path()
+    if p.exists():
+        backup=p.with_name('market_edit_template.before_auto_price_stock.xlsx')
+        os.replace(p,backup)
+
+
 def _signature(rows):
     return sorted((str(r['product']),str(r['id']),r['label'],bool(r['enabled'])) for r in rows)
 

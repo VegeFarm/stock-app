@@ -319,50 +319,6 @@ def automatic_stocks(rows,results,normal,bulk_products,matcher,*,managed=None):
     return automatic_stock_plan(rows,results,normal,bulk_products,matcher,managed=managed)[0]
 
 
-def fetch_auto_price_inputs(cfg, rows, matcher):
-    """Read all displayed normal SKUs (including sold-out), then verify relevant details."""
-    import market_pricing as mp
-    parents={}
-    for r in rows:
-        p=str(r['product']); base=integer(r.get('base'),'기본 판매가',1)
-        if p in parents and parents[p]!=base: raise ValueError('카테고리 기본 판매가 불일치')
-        parents[p]=base
-    if set(parents)!=set(cfg['categories'].values()): raise ValueError('카테고리 누락')
-    names={mp.norm(name) for r in rows for name,ok,_ in [market.market_match(r['label'],matcher)] if ok}
-    excluded=set(mp.validate(cfg.get('pricing',{}))['excluded'])
-    candidates={}; seen=set(); total=None
-    for page in range(1,101):
-        response=market.relay_call('/naver/products/search',{'body':{'page':page,'size':500,'orderType':'NO','productStatusTypes':['SALE','OUTOFSTOCK']}})
-        data=response.get('data',{}); content=data.get('contents'); pages=data.get('totalPages')
-        if not isinstance(content,list) or type(pages) is not int or pages<0 or pages>100: raise ValueError('일반상품 목록 페이지 응답 확인 필요')
-        if total is None: total=pages
-        if total!=pages: raise ValueError('조회 도중 상품목록 변경: 다시 불러오세요.')
-        if not content and page<pages: raise ValueError('일반상품 목록 조회 누락')
-        for parent in content:
-            for c in parent.get('channelProducts',[]):
-                if c.get('channelServiceType')!='STOREFARM': continue
-                p=str(c.get('channelProductNo','')); title=str(c.get('name','')).strip()
-                if not p.isdigit() or not title: raise ValueError('일반상품 번호/이름 확인 필요')
-                if p in seen: raise ValueError('일반상품 목록 중복: 다시 불러오세요.')
-                seen.add(p)
-                if p in parents or p in excluded or c.get('channelProductDisplayStatusType')!='ON' or c.get('statusType') not in ('SALE','OUTOFSTOCK'): continue
-                name,ok,_=market.market_match(title,matcher)
-                if ok and mp.norm(name) in names: candidates[p]=title
-        if page>=pages: break
-    else: raise ValueError('일반상품 조회 최대 페이지 초과')
-    normal=[]; ids=sorted(candidates)
-    for start in range(0,len(ids),8):
-        batch=ids[start:start+8]
-        response=market.relay_call('/naver/market/reference-products/read',{'products':batch})
-        detail=response.get('products',[])
-        if len(detail)!=len(batch) or {str(r['product']) for r in detail}!=set(batch): raise ValueError('기준 일반상품 상세 조회 누락')
-        for r in detail:
-            if r['title']!=candidates[str(r['product'])]: raise ValueError('일반상품 이름이 조회 중 변경되었습니다.')
-            if r.get('active') is not True: raise ValueError('일반상품 전시 상태가 조회 중 변경되었습니다. 다시 불러오세요.')
-            normal.append({k:r[k] for k in ('product','title','price','issue','stock')})
-    return sorted(normal,key=lambda r:r['product']),parents
-
-
 def combined_changes(rows,results,prices,stocks,force_zero=False):
     """Same absolute targets and fail-closed states as export_price_stock."""
     import market_pricing as mp
@@ -389,6 +345,40 @@ def combined_changes(rows,results,prices,stocks,force_zero=False):
     return changes
 
 
-def push_combined(changes):
+def prepare_excel_combined(cfg, rows, results, prices, stocks, parents, *, force_zero=False):
+    """Excel is the sole pricing source. Read only the registered market options.
+
+    All option IDs, names, usage, price, stock and base must still match the Excel.
+    The live origin ID is attached only after that check; never guessed from the channel ID.
+    """
+    if not rows or {str(r['product']) for r in rows} != set(cfg['categories'].values()):
+        raise ValueError('엑셀에 등록된 장보기 카테고리가 모두 필요합니다.')
+    def index(items):
+        out={option_identity(r):r for r in items}
+        if len(out)!=len(items): raise ValueError('중복 옵션번호: 다시 불러오세요.')
+        return out
+    source=index(rows)
+    live=market.fetch_live_options(cfg)
+    actual=index(live)
+    if set(source)!=set(actual):
+        raise ValueError('엑셀과 네이버의 옵션 구성이 다릅니다. 최신 전체 수정양식을 다시 업로드하세요.')
+    enriched=[]
+    for key,r in source.items():
+        current=actual[key]
+        base=integer(parents.get(key[0]),'엑셀 기본 판매가',1)
+        if any(r[k]!=current.get(k) for k in ('label','enabled','price','stock')) or current.get('base')!=base:
+            raise ValueError(f"{r['label']}: 엑셀 이후 장보기 옵션 가격·재고·이름 또는 기본 판매가가 변경되었습니다. 최신 전체 수정양식을 다시 업로드하세요. 반영하지 않았습니다.")
+        origin=str(current.get('origin',''))
+        if not origin.isdigit() or int(origin)<=0: raise ValueError('네이버 원상품번호 확인 필요')
+        enriched.append({**r,'base':base,'origin':origin})
+    changes=combined_changes(enriched,results,prices,stocks,force_zero)
+    affected={c['product'] for c in changes}
+    expected={p:snapshot([r for r in enriched if r['product']==p]) for p in sorted(affected)}
+    return changes,expected
+
+
+def push_combined(changes,expected=None):
     if not changes: return {'ok':True,'sent':0}
-    return market.relay_call('/naver/market/options/price-stock',{'changes':changes})
+    body={'changes':changes}
+    if expected is not None: body['expected_options']=expected
+    return market.relay_call('/naver/market/options/price-stock',body)

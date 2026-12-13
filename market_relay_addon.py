@@ -9,6 +9,11 @@ import requests
 import os
 from copy import deepcopy
 import re
+import time
+import json
+import tempfile
+from pathlib import Path
+from datetime import datetime
 
 API=os.environ.get('NAVER_COMMERCE_BASE_URL','https://api.commerce.naver.com/external').rstrip('/')
 
@@ -18,6 +23,8 @@ def install_market_routes(app, token_provider, shared_token):
     if not isinstance(shared_token,str) or not shared_token:
         raise ValueError('RELAY_SHARED_TOKEN required')
     lock=RLock()
+    request_lock=RLock()
+    last_started=None
     def auth(authorization):
         if not compare_digest(authorization or '', 'Bearer '+shared_token):
             raise HTTPException(401,'Unauthorized')
@@ -26,16 +33,44 @@ def install_market_routes(app, token_provider, shared_token):
         if not s.isdigit() or int(s)<=0: raise HTTPException(400,'Invalid product or option number')
         return s
     def api(method,path,body=None):
-        token=token_provider()
-        if not isinstance(token,str) or not token: raise HTTPException(503,'Naver token unavailable')
-        try:
-            response=requests.request(method,API+path,headers={'Authorization':'Bearer '+token},json=body,timeout=30)
-        except requests.RequestException:
-            raise HTTPException(502,'Naver connection failed. Verify actual stock before retrying.')
+        # Limit market API starts to one per second, shared across market requests.
+        # No automatic retry of writes (or 429); the caller must inspect actual state.
+        nonlocal last_started
+        with request_lock:
+            token=token_provider()
+            if not isinstance(token,str) or not token: raise HTTPException(503,'Naver token unavailable')
+            if last_started is not None:
+                delay=1.0-(time.monotonic()-last_started)
+                if delay>0: time.sleep(delay)
+            last_started=time.monotonic()
+            try:
+                response=requests.request(method,API+path,headers={'Authorization':'Bearer '+token},json=body,timeout=30)
+            except requests.RequestException:
+                raise HTTPException(502,'Naver connection failed. Verify actual stock before retrying.')
         if not response.ok:
-            raise HTTPException(502,f'Naver HTTP {response.status_code}; trace={response.headers.get("GNCP-GW-Trace-ID", "")}')
+            headers=getattr(response,'headers',{})
+            trace=headers.get('GNCP-GW-Trace-ID','')
+            if response.status_code==429:
+                hint=headers.get('Retry-After','')
+                raise HTTPException(429,f'네이버 API 호출 제한(429). 자동 재시도하지 않습니다. 실제 반영 여부를 확인하세요. Retry-After={hint}; trace={trace}')
+            raise HTTPException(502,f'Naver HTTP {response.status_code}; trace={trace}')
         if not response.content: return {}
         return response.json()
+    def backup_structure(p,data):
+        # Local seller-controlled backups, never returned to the caller.
+        path=Path(os.environ.get('MARKET_STRUCTURE_BACKUP_DIR') or str(Path(__file__).resolve().parent/'market_structure_backups'))
+        name=None
+        try:
+            path.mkdir(mode=0o700,parents=True,exist_ok=True)
+            fd,name=tempfile.mkstemp(dir=path,prefix=f"{p}_{datetime.now().strftime('%Y%m%d_%H%M%S')}_",suffix='.json')
+            with os.fdopen(fd,'w',encoding='utf-8') as f:
+                json.dump(data,f,ensure_ascii=False,indent=2)
+                f.flush(); os.fsync(f.fileno())
+        except Exception:
+            if name:
+                try: os.unlink(name)
+                except OSError: pass
+            raise HTTPException(500,'상품정보 백업 실패: 수정하지 않았습니다. 중계서버 백업 폴더를 확인하세요.')
     def read_one(p, full=False):
         p=number(p)
         data=api('GET',f'/v2/products/channel-products/{p}')
@@ -102,31 +137,6 @@ def install_market_routes(app, token_provider, shared_token):
                     raise HTTPException(e.status_code, f'Completed channel products: {completed}; current result uncertain: {p}; {e.detail}')
             return {'ok':True,'sent':len(changes),'completed':completed}
 
-    @app.post('/naver/market/reference-products/read')
-    def market_reference_products(body:dict, authorization:str=Header(default='')):
-        auth(authorization)
-        products=body.get('products')
-        if not isinstance(products,list) or not 1<=len(products)<=8 or len(set(map(str,products)))!=len(products): raise HTTPException(400,'Invalid products')
-        result=[]
-        for p in products:
-            p=number(p); data=api('GET',f'/v2/products/channel-products/{p}')
-            origin=data.get('originProduct') or {}; channel=data.get('smartstoreChannelProduct') or {}
-            title=channel.get('channelProductName') or origin.get('name')
-            price=origin.get('salePrice'); stock=origin.get('stockQuantity'); issue=''
-            info=(origin.get('detailAttribute') or {}).get('optionInfo') or {}
-            groups=info.get('optionCombinationGroupNames') or {}; combo=info.get('optionCombinations') or []
-            simple=info.get('optionSimple') or []
-            simple_groups={str(x.get('groupName') or '').strip() for x in simple}
-            if combo and (str(groups.get('optionGroupName1') or '').strip()!='배송방법' or any(groups.get(k) for k in ('optionGroupName2','optionGroupName3','optionGroupName4'))): issue='일반상품 옵션별 판매 규격 확인 필요'
-            if simple and simple_groups!={'배송방법'}: issue='일반상품 옵션별 판매 규격 확인 필요'
-            if info.get('optionStandards') or info.get('optionCustom'): issue='일반상품 옵션별 판매 규격 확인 필요'
-            if combo and any(type(x.get('price',0)) is not int or x.get('price',0)!=0 for x in combo): issue='배송방법별 추가금액 확인 필요'
-            if type(price) is not int or price<=0: price=None; issue=issue or '일반상품 판매가 확인 필요'
-            if type(stock) is not int or stock<0: stock=None
-            if not title: raise HTTPException(422,'Missing normal product name')
-            result.append({'product':p,'title':title,'price':price,'stock':stock,'issue':issue,'active':origin.get('statusType') in ('SALE','OUTOFSTOCK') and channel.get('channelProductDisplayStatusType')=='ON'})
-        return {'ok':True,'products':result}
-
     @app.post('/naver/market/options/price-stock')
     def market_price_stock(body:dict, authorization:str=Header(default='')):
         auth(authorization)
@@ -143,8 +153,24 @@ def install_market_routes(app, token_provider, shared_token):
             if c['price']==c['expected_price'] and c['stock']==c['expected_stock']: raise HTTPException(400,'No change')
             seen.add((p,i)); grouped[p].append(c)
         if len(grouped)>3: raise HTTPException(400,'Too many category products')
+        expected_options=body.get('expected_options')
+        if expected_options is not None:
+            if not isinstance(expected_options,dict) or set(expected_options)!=set(grouped): raise HTTPException(400,'Invalid expected categories')
+            for p,rs in expected_options.items():
+                if not isinstance(rs,list) or not 1<=len(rs)<=500: raise HTTPException(400,'Invalid expected options')
+                ids=set()
+                for r in rs:
+                    if not isinstance(r,dict) or not isinstance(r.get('label'),str) or type(r.get('enabled')) is not bool or type(r.get('stock')) is not int or type(r.get('price')) is not int: raise HTTPException(400,'Invalid expected option')
+                    i=number(r.get('id'))
+                    if i in ids: raise HTTPException(400,'Duplicate expected option')
+                    ids.add(i)
         def build(p,cs):
             rows=read_one(p); current={r['id']:r for r in rows}; targets={r['id']:r['price'] for r in rows}; opts=[]; base=rows[0]['base']; origin=rows[0]['origin']; price_changed=False
+            if expected_options is not None:
+                fields=('id','label','stock','price','enabled')
+                def sig(rs): return {str(r['id']):tuple(r[k] for k in fields[1:]) for r in rs}
+                if len(current)!=len(rows) or sig(rows)!=sig(expected_options[p]):
+                    raise HTTPException(409,'엑셀 이후 카테고리 옵션 정보 변경. 최신 엑셀로 다시 확인하세요.')
             for c in cs:
                 r=current.get(str(c['id']))
                 if not r or any(r[k]!=c[v] for k,v in [('origin','origin'),('label','label'),('base','base'),('enabled','enabled'),('price','expected_price'),('stock','expected_stock')]): raise HTTPException(409,'Option/base/price/stock changed. Refresh and review.')
@@ -244,6 +270,7 @@ def install_market_routes(app, token_provider, shared_token):
             # Naver documents omission of detailContent as preserving the existing editor content.
             payload['originProduct'].pop('detailContent',None)
             if dry_run: return {'ok':True,'dry_run':True,'base':base}
+            backup_structure(p,data)
             api('PUT',f'/v2/products/channel-products/{p}',payload)
             # Never retry or overwrite a potentially newer stock quantity.
             after,after_data=read_one(p,full=True)
