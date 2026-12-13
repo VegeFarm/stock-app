@@ -373,27 +373,20 @@ def render_categories(cfg,a):
                     cfg['categories']=new
                 _save(cfg,catalog=True)
     items,matcher=_catalog(cfg,a)
-    # Import controls are conditional; saved catalog and edit tools are common.
-    mode=st.radio('입력 방식',['수동 가져오기','자동 가져오기'],horizontal=True,key='market_catalog_import_mode')
-    if mode=='수동 가져오기':
-        st.caption('스마트스토어 상품 수정양식')
-        f=st.file_uploader('엑셀 파일 업로드',type=['xlsx'],key='market_catalog_upload',on_change=_reset_catalog_upload)
-        _auto_stage_catalog_upload(cfg,f,matcher)
-        if st.session_state.get('market_catalog_upload_error'):
-            st.error(st.session_state['market_catalog_upload_error'])
-        if f is not None:
-            st.caption('같은 파일을 다시 확인하려면 업로드 파일을 제거하고 다시 선택하세요.')
-    else:
-        import os
-        configured=bool(os.environ.get('RELAY_BASE_URL','').strip() and os.environ.get('RELAY_SHARED_TOKEN','').strip())
-        st.caption('네이버 API를 이용한 옵션 조회')
-        if not configured: st.info('네이버 API 미연결 상태입니다.')
-        if st.button('네이버 API 옵션정보 불러오기',use_container_width=True,disabled=not configured):
-            st.session_state.pop('market_catalog_pending',None)
-            try:
-                _stage_catalog(cfg,market.fetch_live_options(cfg),'자동',matcher)
-            except Exception as e:
-                st.error(f'옵션 조회 실패 — 기존 저장 목록 유지: {e}')
+    # Catalog import is Excel-only. Keep the live-option API for stock allocation.
+    pending=st.session_state.get('market_catalog_pending')
+    if pending and pending.get('source')=='자동':
+        st.session_state.pop('market_catalog_pending',None)
+        st.session_state.pop('market_catalog_delete_confirm',None)
+        st.session_state.pop('market_catalog_policy',None)
+    st.session_state.pop('market_catalog_import_mode',None)
+    st.caption('스마트스토어 상품 수정양식')
+    f=st.file_uploader('엑셀 파일 업로드',type=['xlsx'],key='market_catalog_upload',on_change=_reset_catalog_upload)
+    _auto_stage_catalog_upload(cfg,f,matcher)
+    if st.session_state.get('market_catalog_upload_error'):
+        st.error(st.session_state['market_catalog_upload_error'])
+    if f is not None:
+        st.caption('같은 파일을 다시 확인하려면 업로드 파일을 제거하고 다시 선택하세요.')
     _render_catalog_pending(cfg,matcher)
     _show_catalog_history(cfg)
     _render_catalog_restore(cfg,matcher)
