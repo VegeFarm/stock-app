@@ -431,13 +431,14 @@ def render_categories(cfg,a):
 
 
 
-def _catalog_edit_template(cfg):
-    try:
-        data,stamp=catalog_edit.read_template(cfg)
-        st.caption(f'저장된 수정양식: {stamp} (KST) · 네이버의 현재 가격·재고와 일치하는지 확인하세요.')
-        return data
-    except (ValueError,OSError) as e:
-        st.info(str(e)); return None
+def _catalog_edit_upload(cfg,key):
+    f=st.file_uploader('최신 전체 상품 수정양식 업로드',type=['xlsx'],key=key)
+    if f is None:
+        return None
+    data=f.getvalue()
+    try: catalog_edit.validate_edit_upload(data,cfg)
+    except Exception as e: st.warning(str(e)); return None
+    return data
 
 
 def _catalog_edit_fingerprint(data,*values):
@@ -445,51 +446,82 @@ def _catalog_edit_fingerprint(data,*values):
     return sha256(data+json.dumps(values,ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
 
 
+def _catalog_auto_commit(cfg,matcher,operation,cat,text,stock,keys):
+    try:
+        latest=market.load_config()
+        if market.catalog_state(latest)!=market.catalog_state(cfg): raise ValueError('저장된 상품목록이 변경되었습니다. 다시 선택하세요.')
+        if operation=='상품 추가':
+            live=catalog_edit.apply_auto_add(latest,cat,text,stock,matcher)
+        else:
+            live=catalog_edit.apply_auto_delete(latest,cat,keys)
+        latest_after=market.load_config()
+        if market.catalog_state(latest_after)!=market.catalog_state(latest):
+            raise ValueError('네이버 적용 후 저장된 상품목록이 변경되었습니다. 최신 옵션을 불러와 저장하세요.')
+        new=market._commit_catalog(latest_after,live,'상품목록 관리(자동 '+operation+')',matcher)
+        for k in ('market_catalog_add_live','market_stock_file_bytes','market_price_result'):
+            st.session_state.pop(k,None)
+        st.session_state['market_manual_reset_upload']=True
+        st.session_state['market_catalog_feedback']='네이버 옵션 변경 및 재조회 확인 완료'
+        _save(new,catalog=True,notice=True)
+    except Exception as e:
+        st.error(f'적용 또는 재조회 실패: {e}. 네이버 실제 반영 여부를 먼저 확인하세요. 자동 재시도하지 않습니다.')
+
+
 def _render_catalog_add(cfg,matcher):
-    with st.expander('➕ 상품 추가',expanded=False):
+    with st.expander('상품 추가·삭제',expanded=False):
         available=[c for c in market.CATEGORIES if c in cfg['categories']]
         if not available:
             st.caption('카테고리 상품번호를 먼저 저장하세요.'); return
-        mode=st.radio('상품 추가 방식',['수동','자동'],horizontal=True,key='market_catalog_add_mode')
+        mode=st.radio('처리 방식',['수동','자동'],horizontal=True,label_visibility='collapsed',key='market_catalog_add_mode')
+        if hasattr(st,'segmented_control'):
+            operation=st.segmented_control('작업 선택',['상품 추가','상품 삭제'],default='상품 추가',label_visibility='collapsed',key='market_catalog_operation')
+        else:
+            operation=st.radio('작업 선택',['상품 추가','상품 삭제'],horizontal=True,label_visibility='collapsed',key='market_catalog_operation')
+        if operation is None: return
+        data=_catalog_edit_upload(cfg,'market_catalog_edit_fresh_upload') if mode=='수동' else None
         cat=st.selectbox('카테고리',available,key='market_catalog_add_cat')
-        text=st.text_input('상품명',placeholder='예: 셀러리악 1통',key='market_catalog_add_name')
-        stock=int(st.number_input('재고 설정',min_value=0,max_value=99999999,value=0,step=1,key='market_catalog_add_quantity'))
-        st.caption('상품명에 판매 규격을 포함하세요. 신규 옵션 추가금액은 0원(카테고리 기본 판매가)이며, 실제 가격은 확인 후 가격책정 규칙에 따라 수정하세요.')
+        text=''; stock=0; keys=[]
+        if operation=='상품 추가':
+            text=st.text_input('상품명',placeholder='예: 셀러리악 1통',key='market_catalog_add_name')
+            stock=int(st.number_input('재고 설정',min_value=0,max_value=99999999,value=0,step=1,key='market_catalog_add_quantity'))
+            st.caption('신규 옵션 추가금액은 0원입니다. 등록 전 판매가를 확인하세요.')
+        else:
+            options=sorted([r for r in cfg['options'] if r['category']==cat],key=lambda r:market.option_text(r['label']))
+            by_key={market.option_key(r):r for r in options}
+            for k,r in by_key.items():
+                if st.checkbox(market.option_text(r['label']),key='market_catalog_delete_choice_'+_catalog_edit_fingerprint(b'',k,r['label'])):
+                    keys.append(k)
+            st.caption(f'선택한 상품: {len(keys)}개')
+        st.markdown('---')
+        ready=bool(text.strip()) if operation=='상품 추가' else bool(keys)
         if mode=='수동':
-            data=_catalog_edit_template(cfg)
-            if data is None or not text.strip(): return
-            try: payload,new=catalog_edit.export_add(data,cfg,cat,text,stock,matcher)
-            except ValueError as e: st.warning(str(e)); return
-            st.caption(f"추가 옵션: {new['label']} / 재고 {new['stock']:,} / 추가금액 0원")
-            st.warning('저장한 원본의 기존 옵션·가격·재고가 현재 네이버와 같은 경우에만 사용하세요. 신규 옵션의 실제 업로드 성공 여부는 판매자센터에서 확인한 후 최신 수정양식으로 목록을 업데이트하세요.')
-            fingerprint=_catalog_edit_fingerprint(data,cat,text,stock)
-            confirmed=st.checkbox('저장된 원본과 네이버의 현재 정보 및 신규 옵션 판매가를 확인했습니다.',key='market_catalog_add_confirm_'+fingerprint)
-            st.download_button('수정엑셀 다운로드',payload,'천원의장보기_상품추가_수정양식.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_catalog_add_dl_'+fingerprint,disabled=not confirmed)
+            payload=b''; filename='천원의장보기_상품추가_수정양식.xlsx'; button='수정엑셀 다운로드'; confirmed=False
+            if data is not None and ready:
+                try:
+                    if operation=='상품 추가':
+                        payload,new=catalog_edit.export_add(data,cfg,cat,text,stock,matcher)
+                        st.caption(f"추가 옵션: {new['label']} / 재고 {new['stock']:,} / 추가금액 0원")
+                    else:
+                        payload,step=catalog_edit.export_delete(data,cfg,cat,keys)
+                        filename='천원의장보기_상품삭제_수정양식.xlsx'
+                        if step=='zero':
+                            filename='천원의장보기_삭제준비_재고0.xlsx'; button='재고 0 수정엑셀 다운로드 (삭제 준비)'
+                            st.warning('선택한 옵션의 재고를 먼저 0으로 적용하고 최신 수정양식을 다시 업로드하세요.')
+                        else:
+                            st.warning('삭제용 수정양식은 검증용입니다. 네이버에서 옵션번호 생략이 실제 삭제되는지는 미확인입니다. 필요하면 판매자센터에서 직접 삭제하세요.')
+                    fingerprint=_catalog_edit_fingerprint(data,operation,cat,text,stock,keys)
+                    confirmed=st.checkbox('최신 원본과 변경 내용을 확인했습니다.',key='market_catalog_edit_confirm_'+fingerprint)
+                except Exception as e: st.warning(str(e)); payload=b''
+            st.download_button(button,payload,filename,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_catalog_edit_download',disabled=not (payload and confirmed),use_container_width=True)
         else:
             import os
             configured=bool(os.environ.get('RELAY_BASE_URL','').strip() and os.environ.get('RELAY_SHARED_TOKEN','').strip())
-            st.caption('API 연결 후에는 네이버 최신 옵션을 조회하여 신규 옵션을 등록하고, 발급된 옵션번호로 설정 재고를 반영합니다. 별도 엑셀 업로드는 필요 없습니다.')
-            st.caption('기존 중계서버 안전조건: 선택 카테고리의 기존 옵션 전체 재고 0 및 구조 수정 API 허용이 필요합니다.')
-            if not configured: st.info('네이버 API 미연결 — 자동 적용은 연결 및 구조 변경 허용 후 사용할 수 있습니다.')
-            fingerprint=_catalog_edit_fingerprint(b'',cat,text,stock)
-            confirmed=st.checkbox('실제 네이버 옵션 추가 및 신규 판매가·재고를 확인했습니다.',key='market_catalog_add_auto_confirm_'+fingerprint)
-            if st.button('네이버에 바로 적용',disabled=not (configured and confirmed and text.strip()),key='market_catalog_add_apply_'+fingerprint):
-                try:
-                    latest=market.load_config()
-                    if latest['categories']!=cfg['categories']: raise ValueError('카테고리 연결이 변경되었습니다. 다시 선택하세요.')
-                    live=catalog_edit.apply_auto_add(latest,cat,text,stock,matcher)
-                    latest_after=market.load_config()
-                    if market.catalog_state(latest_after)!=market.catalog_state(latest):
-                        raise ValueError('네이버 적용 후 저장된 상품목록이 변경되었습니다. 최신 옵션을 불러와 저장하세요.')
-                    new=market._commit_catalog(latest_after,live,'상품목록 관리(자동 추가)',matcher)
-                    st.session_state.pop('market_catalog_add_live',None)
-                    st.session_state.pop('market_stock_file_bytes',None)
-                    st.session_state.pop('market_price_result',None)
-                    st.session_state['market_manual_reset_upload']=True
-                    st.session_state['market_catalog_feedback']='네이버 신규 옵션·재고 반영 및 재조회 확인 완료'
-                    _save(new,catalog=True,notice=True)
-                except Exception as e:
-                    st.error(f'적용 또는 재조회 실패: {e}. 네이버 실제 반영 여부를 먼저 확인하세요. 자동 재시도하지 않습니다.')
+            if not configured: st.info('네이버 API 미연결 — 연결 및 구조 변경 허용 후 사용 가능합니다.')
+            else: st.caption('선택 카테고리 전체 옵션 재고 0 및 구조 수정 API 허용이 필요합니다.')
+            fingerprint=_catalog_edit_fingerprint(b'',operation,cat,text,stock,keys)
+            confirmed=st.checkbox('실제 네이버 변경 내용을 확인했습니다.',key='market_catalog_edit_auto_confirm_'+fingerprint) if configured and ready else False
+            if st.button('네이버 '+operation,disabled=not (configured and ready and confirmed),key='market_catalog_edit_apply_'+fingerprint,use_container_width=True):
+                _catalog_auto_commit(cfg,matcher,operation,cat,text,stock,keys)
 
 
 def _render_catalog_move(cfg,matcher):
@@ -503,21 +535,21 @@ def _render_catalog_move(cfg,matcher):
         available=[c for c in market.CATEGORIES if c in cfg['categories'] and c!=row['category']]
         target=st.selectbox('변경할 카테고리',available,key='market_catalog_move_target_'+row['product'])
         st.caption(f"{row['category']} → {target}")
-        data=_catalog_edit_template(cfg)
+        data=_catalog_edit_upload(cfg,'market_catalog_move_fresh_upload')
         if data is None: return
         try: payload,info=catalog_edit.export_move(data,cfg,key,target,matcher)
         except ValueError as e: st.warning(str(e)); return
         if info['existing']:
             st.caption('대상 카테고리에 이미 동일한 옵션이 있습니다. 대상 옵션번호·가격·재고를 유지하고 출발 카테고리 옵션만 제거하는 방식입니다.')
         if info['step']=='zero':
-            st.warning(f"기존 옵션 재고가 {info['source']['stock']:,}개입니다. 먼저 해당 옵션만 재고 0으로 변경하는 수정양식을 적용하고, 위 수동 가져오기에서 최신 수정양식을 다시 불러오세요.")
+            st.warning(f"기존 옵션 재고가 {info['source']['stock']:,}개입니다. 먼저 해당 옵션만 재고 0으로 변경하는 수정양식을 적용하고, 최신 수정양식을 다시 업로드하세요.")
             label='재고 0 수정엑셀 다운로드 (이동 준비)'; filename='천원의장보기_이동준비_재고0.xlsx'
         else:
             if info['new']: st.caption(f"대상 신규 옵션: {info['new']['label']} · 추가금액 {info['new']['price']:,}원 · 재고 0")
             st.warning('구성 변경 수정양식은 검증용입니다. 네이버가 원본 옵션번호 생략을 실제 삭제로 처리하는지는 확인되지 않았습니다. 업로드 후 원본 옵션 삭제 여부와 대상 옵션을 확인하고, 필요하면 판매자센터에서 직접 원본 옵션을 삭제하세요. 실제 변경 후 최신 수정양식을 다시 불러와 저장하세요.')
             label='카테고리 변경 수정엑셀 다운로드'; filename='천원의장보기_카테고리변경_수정양식.xlsx'
         fingerprint=_catalog_edit_fingerprint(data,key,target,info['step'])
-        confirmed=st.checkbox('저장된 수정양식이 최신이며 변경 내용을 확인했습니다.',key='market_catalog_move_confirm_'+fingerprint)
+        confirmed=st.checkbox('업로드한 수정양식이 최신이며 변경 내용을 확인했습니다.',key='market_catalog_move_confirm_'+fingerprint)
         st.download_button(label,payload,filename,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_catalog_move_dl_'+fingerprint,disabled=not confirmed)
 
 

@@ -210,3 +210,54 @@ def apply_auto_add(cfg,category,text,stock,matcher):
     if sorted(ms.snapshot([r for r in live if r['product']==p and market.option_key(r)!=market.option_key(current)]),key=lambda r:r['id'])!=sorted(old,key=lambda r:r['id']):
         raise ValueError('기존 옵션 재조회 결과가 달라졌습니다. 판매자센터를 확인하세요.')
     return live
+
+
+def validate_edit_upload(data,cfg):
+    """Require a fresh uploaded workbook covering all registered categories."""
+    wb,ws,header,cols,rows=_open(data,cfg)
+    try:
+        if {r['product'] for r in rows}!=set(cfg['categories'].values()):
+            raise ValueError('전체 장보기 카테고리가 포함된 최신 수정양식을 올려주세요.')
+        if _signature(rows)!=_signature(cfg['options']):
+            raise ValueError('상품목록과 수정양식이 다릅니다. 먼저 위 수동 가져오기에서 상품목록을 업데이트하세요.')
+        return rows
+    finally: wb.close()
+
+
+def export_delete(data,cfg,category,keys):
+    wb,ws,header,cols,rows=_open(data,cfg)
+    try:
+        if _signature(rows)!=_signature(cfg['options']): raise ValueError('상품목록과 수정양식 불일치')
+        p=cfg['categories'][category]; current=[r for r in rows if r['product']==p]
+        keys={tuple(k) for k in keys}; chosen=[r for r in current if market.option_key(r) in keys]
+        if not keys or len(chosen)!=len(keys): raise ValueError('삭제할 옵션을 다시 선택하세요.')
+        if len(chosen)==len(current): raise ValueError('카테고리의 마지막 옵션은 삭제할 수 없습니다.')
+        ids={r['id'] for r in chosen}
+        remaining=[r for r in ms.snapshot(current) if r['id'] not in ids]
+        if not any(r['price']==0 for r in remaining): raise ValueError('삭제 후 옵션가 0원인 상품이 최소 1개 필요합니다.')
+        if any(r['stock'] for r in chosen):
+            n=current[0]['row']; quantities=market.lines(ws.cell(n,cols['옵션 재고수량']).value)
+            for r in chosen: quantities[r['index']]='0'
+            ws.cell(n,cols['옵션 재고수량']).value='\n'.join(quantities); step='zero'
+        else:
+            n=_write(ws,cols,rows,p,remaining); step='delete'
+        _trim(ws,header,cols,{n}); return _bytes(wb),step
+    finally: wb.close()
+
+
+def apply_auto_delete(cfg,category,keys):
+    if not os.environ.get('RELAY_BASE_URL','').strip() or not os.environ.get('RELAY_SHARED_TOKEN','').strip():
+        raise ValueError('네이버 API 중계 연결이 설정되지 않았습니다.')
+    live=market.fetch_live_options(cfg)
+    if _signature(live)!=_signature(cfg['options']): raise ValueError('최신 옵션을 먼저 불러와 상품목록을 저장하세요.')
+    p=cfg['categories'][category]; current=[r for r in live if r['product']==p]
+    keys={tuple(k) for k in keys}; chosen=[r for r in current if market.option_key(r) in keys]
+    if not keys or len(chosen)!=len(keys) or len(chosen)==len(current): raise ValueError('삭제할 옵션을 다시 선택하세요. 마지막 옵션은 삭제 불가합니다.')
+    if any(r['stock'] for r in current): raise ValueError('기존 API 안전조건: 카테고리 전체 옵션 재고를 먼저 0으로 설정하세요.')
+    ids={r['id'] for r in chosen}; old=ms.snapshot(current); desired=[r for r in old if r['id'] not in ids]
+    if not any(r['price']==0 for r in desired): raise ValueError('삭제 후 옵션가 0원인 상품이 최소 1개 필요합니다.')
+    ms.push_structure({'product':p,'expected':old,'desired':desired})
+    after=market.fetch_live_options(cfg)
+    if sorted(ms.snapshot([r for r in after if r['product']==p]),key=lambda r:r['id'])!=sorted(desired,key=lambda r:r['id']):
+        raise ValueError('삭제 후 재조회 결과 불일치. 판매자센터를 확인하세요.')
+    return after
