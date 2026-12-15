@@ -984,86 +984,30 @@ def _sales_frame(selected,matcher,prices=None,results=None,stocks=None,shortages
             display_status=' · '.join(v for v in (display_status,'직접 수정') if v)
         if key in (price_overrides or {}):
             display_status=' · '.join(v for v in (display_status,'가격 직접 수정') if v)
+        # Streamlit does not render Styler colors on editable cells. Keep the
+        # price direction visible in the read-only status cell instead.
+        if extra!=r['price']:
+            display_status=' · '.join(v for v in (display_status,'↑ 인상' if extra>r['price'] else '↓ 인하') if v)
         records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':(stocks or {}).get(key,0 if status=='판매 제한' else r['stock']),**({'상태':display_status} if results is not None else {})})
     return pd.DataFrame(records)
 
 
-def _sales_grid_frame(df,selected,managed,*,force_zero=False):
-    """Keep comparison/identity metadata hidden from the editable columns."""
-    if len(df)!=len(selected): raise ValueError('옵션 행 수가 일치하지 않습니다.')
-    frame=df.copy()
-    frame['_row_id']=[f'r{i}' for i in range(len(selected))]
-    frame['_original_extra']=[r['price'] for r in selected]
-    frame['_managed']=[bool(managed.get(market_sales.option_identity(r),False)) for r in selected]
-    frame['_stock_warning']=[force_zero or str(v).split(' · ')[0] in ('판매 제한','기준 재고 부족') for v in df['상태']]
-    return frame
+def _sales_style(df,selected,colors,managed,*,force_zero=False):
+    def style_row(r):
+        key=market_sales.option_identity(selected[r.name])
+        color=colors.get(key,'')
+        return [
+            'color: #16A34A; font-weight: bold' if c=='옵션명' and managed.get(key,False) else
+            'color: #DC2626; font-weight: bold' if c=='변경 재고' and (force_zero or str(r.get('상태','')).split(' · ')[0] in ('판매 제한','기준 재고 부족')) else
+            'color: '+color if c=='상태' and color else ''
+            for c in df.columns]
+    return df.style.apply(style_row,axis=1)
 
 
-def _sales_grid_edits(baseline,returned):
-    """Only trust changed editable values; associate them by hidden row ID."""
-    if returned is None: return {}
-    if not isinstance(returned,pd.DataFrame): returned=pd.DataFrame(returned)
-    columns=['_row_id','추가금액','변경 재고']
-    if not set(columns).issubset(returned.columns): raise ValueError('수정 표의 열이 일치하지 않습니다.')
-    expected=baseline.set_index('_row_id')
-    if returned['_row_id'].duplicated().any() or set(returned['_row_id'])!=set(expected.index):
-        raise ValueError('수정 표의 옵션 행이 일치하지 않습니다.')
-    edits={}
-    positions={key:i for i,key in enumerate(baseline['_row_id'])}
-    for row in returned[columns].to_dict('records'):
-        row_id=row['_row_id']; prev=expected.loc[row_id]
-        delta={}
-        for col,minimum in [('추가금액',-99999999),('변경 재고',0)]:
-            value=market_sales.integer(row[col],col,minimum)
-            if value!=prev[col]: delta[col]=value
-        if delta: edits[positions[row_id]]=delta
-    return edits
-
-
-def _sales_grid_options(force_zero,JsCode):
-    # Explicitly reset the unchanged cell style; AG Grid merges cellStyle results.
-    price_style=JsCode("""function(p) {
-        const value = Number(p.value), original = Number(p.data._original_extra);
-        return {color: value > original ? '#38BDF8' : value < original ? '#F4A6C1' : 'var(--ag-foreground-color)'};
-    }""")
-    option_style=JsCode("""function(p) { return p.data._managed ?
-        {color:'#16A34A',fontWeight:'bold'} : {color:'var(--ag-foreground-color)',fontWeight:'normal'}; }""")
-    stock_style=JsCode("""function(p) { return p.data._stock_warning ?
-        {color:'#DC2626',fontWeight:'bold'} : {color:'var(--ag-foreground-color)',fontWeight:'normal'}; }""")
-    formatter=JsCode("""function(p) { return p.value == null ? '' : Number(p.value).toLocaleString('ko-KR'); }""")
-    def number_column(field,width,editable=False,minimum=0,style=None):
-        col={'field':field,'headerName':field,'width':width,'minWidth':width,'editable':editable,
-             'cellDataType':'number','type':'numericColumn','valueFormatter':formatter}
-        if editable:
-            col.update(cellEditor='agNumberCellEditor',cellEditorParams={'min':minimum,'max':99999999,'precision':0,'step':1})
-        if style is not None: col['cellStyle']=style
-        return col
-    return {
-        'defaultColDef':{'editable':False,'sortable':False,'filter':False,'resizable':True,'suppressMovable':True,'suppressHeaderMenuButton':True},
-        'columnDefs':[
-            {'field':'옵션명','headerName':'옵션명','flex':2,'minWidth':110,'cellStyle':option_style,'tooltipField':'옵션명'},
-            number_column('추가금액',78,True,-99999999,price_style),
-            number_column('현재 재고',72),
-            number_column('변경 재고',72,not force_zero,0,stock_style),
-            {'field':'상태','headerName':'상태','flex':1,'minWidth':85,'tooltipField':'상태'},
-            *[{'field':field,'hide':True,'editable':False,'suppressColumnsToolPanel':True} for field in ('_row_id','_original_extra','_managed','_stock_warning')],
-        ],
-        'getRowId':JsCode('function(p) { return p.data._row_id; }'),
-        'singleClickEdit':True,'stopEditingWhenCellsLoseFocus':True,
-        'headerHeight':35,'rowHeight':35,'suppressContextMenu':True,
-    }
-
-
-def _render_sales_grid(frame,widget_key,source,keys,automatic,known,force_zero):
-    from st_aggrid import AgGrid, DataReturnMode, JsCode
-    response=AgGrid(frame,gridOptions=_sales_grid_options(force_zero,JsCode),
-                    height=min(850,40+35*len(frame)),key=widget_key,
-                    data_return_mode=DataReturnMode.AS_INPUT,update_on=['cellValueChanged'],
-                    allow_unsafe_jscode=True,enable_enterprise_modules=False,theme='streamlit')
+def _sales_stock_edited(widget_key,source,keys,automatic,known,force_zero):
     if st.session_state.get('market_sales_override_source')!=source: return
     try:
-        edits=_sales_grid_edits(frame,response['data'])
-        if not edits: return
+        edits=st.session_state[widget_key].get('edited_rows',{})
         stock_edits,price_edits=market_sales.apply_sales_editor_changes(
             st.session_state.get('market_sales_overrides',{}),
             st.session_state.get('market_sales_price_overrides',{}),edits,keys,automatic,known,force_zero=force_zero)
@@ -1072,10 +1016,8 @@ def _render_sales_grid(frame,widget_key,source,keys,automatic,known,force_zero):
         st.session_state.pop('market_sales_edit_error',None)
     except (ValueError,TypeError,KeyError) as e:
         st.session_state['market_sales_edit_error']=str(e)
-    # Rebuild from validated state before exporting; rejected values never leak
-    # into the next render or the downloadable workbook.
+    # Each accepted/rejected edit gets a clean baseline; don't replay old row deltas.
     st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
-    st.rerun()
 
 
 def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=False,force_zero=False):
@@ -1098,6 +1040,7 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     overrides=market_sales.validate_stock_overrides(st.session_state.get('market_sales_overrides',{}),by_key)
     price_overrides=market_sales.validate_price_overrides(st.session_state.get('market_sales_price_overrides',{}),by_key)
     prices=market_sales.effective_prices(prices,by_key,price_overrides)
+    colors=market_sales.applied_price_colors(results,prices,price_overrides)
     if price_overrides and st.button('직접 수정 가격 초기화',key='market_sales_clear_prices'):
         st.session_state.pop('market_sales_price_overrides',None)
         st.session_state.pop('market_sales_edit_error',None)
@@ -1107,7 +1050,7 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     if force_zero:
         st.warning('모든 재고 0 적용 중: 변경 재고 전체를 0으로 설정합니다. 추가금액은 계속 수정할 수 있습니다. 가격 재계산을 누르면 자동 재고 설정 및 재고 직접 수정이 다시 가능합니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
     st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다. 고정 판매가는 현재 장보기 재고를 유지합니다.')
-    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 추가금액은 기본 판매가 대비 금액이며 허용 범위 내에서 입력하세요. 직접 수정값은 자동 설정보다 우선하며 가격 재계산 후에도 유지됩니다. 새 엑셀을 불러오면 초기화됩니다. 추가금액 색상: 원본 엑셀보다 인상은 하늘색, 인하는 연분홍색, 동일하면 기본 글자색입니다.')
+    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 추가금액은 기본 판매가 대비 금액이며 허용 범위 내에서 입력하세요. 직접 수정값은 자동 설정보다 우선하며 가격 재계산 후에도 유지됩니다. 새 엑셀을 불러오면 초기화됩니다. 가격 인상·인하는 상태란의 ↑(하늘색)·↓(연분홍색)로 표시합니다.')
     st.caption('판매 제한·기준 재고 부족은 상태란에서 확인하세요. 직접 가격을 수정해도 판매 제한 및 자동 재고 설정은 그대로 유지됩니다.')
     if st.session_state.get('market_sales_edit_error'):
         st.error('직접 수정 실패: '+st.session_state['market_sales_edit_error']+' (이전 금액·수량 유지)')
@@ -1122,10 +1065,9 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
             df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages,{} if force_zero else overrides,price_overrides)
             keys=[market_sales.option_identity(r) for r in selected]
             rev=st.session_state.get('market_sales_edit_revision',0)
-            frame=_sales_grid_frame(df,selected,managed,force_zero=force_zero)
-            signature=hashlib.sha256(json.dumps([source,token,c,keys,frame.to_dict('records'),rev,force_zero],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
-            widget_key='market_sales_grid_'+signature
-            _render_sales_grid(frame,widget_key,source,keys,automatic,by_key,force_zero)
+            signature=hashlib.sha256(json.dumps([source,token,c,keys,df.to_dict('records'),rev,force_zero],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
+            widget_key='market_sales_stock_editor_'+signature
+            st.data_editor(_sales_style(df,selected,colors,managed,force_zero=force_zero),hide_index=True,use_container_width=True,num_rows='fixed',height=min(850,38+35*len(df)),key=widget_key,disabled=['옵션명','현재 재고','상태']+(['변경 재고'] if force_zero else []),column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70,min_value=-99999999,max_value=99999999,step=1,required=True),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65,min_value=0,max_value=99999999,step=1,required=True)},on_change=_sales_stock_edited,args=(widget_key,source,keys,automatic,by_key,force_zero))
     return results,prices,stocks,token,overrides,price_overrides
 
 
