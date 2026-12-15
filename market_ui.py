@@ -901,9 +901,12 @@ def _show_reference_options(results, normal):
         st.caption('고정 판매가는 가격 계산에 기준 상품이 필요하지 않으므로, 참고용 일반상품만 표시하며 재고 자동 0/100 설정에는 사용하지 않습니다. 기준 상품 미선정은 —로 표시합니다. 중량은 실제 판매 규격(통·개·봉 등 포함)입니다.')
 
 
-def _reset_sales_overrides():
-    for key in ('market_sales_override_source','market_sales_overrides','market_sales_edit_error'):
+def _reset_sales_overrides(*, keep_prices=False):
+    for key in ('market_sales_overrides','market_sales_edit_error'):
         st.session_state.pop(key,None)
+    if not keep_prices:
+        for key in ('market_sales_override_source','market_sales_price_overrides'):
+            st.session_state.pop(key,None)
     st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
 
 
@@ -966,20 +969,25 @@ def _sync_sales_catalog(cfg,rows,matcher,source):
     return False
 
 
-def _sales_frame(selected,matcher,prices=None,results=None,stocks=None,shortages=None,overrides=None):
+def _sales_frame(selected,matcher,prices=None,results=None,stocks=None,shortages=None,overrides=None,price_overrides=None):
     mapped=market.catalog_items({'options':selected},matcher)
     records=[]
     for r in mapped:
         key=market_sales.option_identity(r); calc=(results or {}).get(key,{})
-        target=(prices or {}).get(key)
         status=calc.get('status','')
-        extra=target-calc['base'] if target is not None and status not in ('설정 확인 필요','판매 제한') else r['price']
+        extra=market_sales.effective_extra(r,calc,prices or {})
         display_status=status if status in ('설정 확인 필요','판매 제한','상한선 적용') else ''
         if status=='정상' and calc.get('method')=='fixed': display_status='고정 판매가'
         elif status in ('정상','상한선 적용') and key in (shortages or set()):
             display_status='기준 재고 부족'
         if key in (overrides or {}):
             display_status=' · '.join(v for v in (display_status,'직접 수정') if v)
+        if key in (price_overrides or {}):
+            display_status=' · '.join(v for v in (display_status,'가격 직접 수정') if v)
+        # Streamlit does not render Styler colors on editable cells. Keep the
+        # price direction visible in the read-only status cell instead.
+        if extra!=r['price']:
+            display_status=' · '.join(v for v in (display_status,'↑ 인상' if extra>r['price'] else '↓ 인하') if v)
         records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':(stocks or {}).get(key,0 if status=='판매 제한' else r['stock']),**({'상태':display_status} if results is not None else {})})
     return pd.DataFrame(records)
 
@@ -990,18 +998,21 @@ def _sales_style(df,selected,colors,managed,*,force_zero=False):
         color=colors.get(key,'')
         return [
             'color: #16A34A; font-weight: bold' if c=='옵션명' and managed.get(key,False) else
-            'color: #DC2626; font-weight: bold' if c=='변경 재고' and (force_zero or r.get('상태') in ('판매 제한','기준 재고 부족')) else
-            'color: '+color if c=='추가금액' and color else ''
+            'color: #DC2626; font-weight: bold' if c=='변경 재고' and (force_zero or str(r.get('상태','')).split(' · ')[0] in ('판매 제한','기준 재고 부족')) else
+            'color: '+color if c=='상태' and color else ''
             for c in df.columns]
     return df.style.apply(style_row,axis=1)
 
 
-def _sales_stock_edited(widget_key,source,keys,automatic):
+def _sales_stock_edited(widget_key,source,keys,automatic,known,force_zero):
     if st.session_state.get('market_sales_override_source')!=source: return
     try:
         edits=st.session_state[widget_key].get('edited_rows',{})
-        st.session_state['market_sales_overrides']=market_sales.apply_stock_editor_changes(
-            st.session_state.get('market_sales_overrides',{}),edits,keys,automatic)
+        stock_edits,price_edits=market_sales.apply_sales_editor_changes(
+            st.session_state.get('market_sales_overrides',{}),
+            st.session_state.get('market_sales_price_overrides',{}),edits,keys,automatic,known,force_zero=force_zero)
+        st.session_state['market_sales_overrides']=stock_edits
+        st.session_state['market_sales_price_overrides']=price_edits
         st.session_state.pop('market_sales_edit_error',None)
     except (ValueError,TypeError,KeyError) as e:
         st.session_state['market_sales_edit_error']=str(e)
@@ -1027,14 +1038,22 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
         _reset_sales_overrides()
         st.session_state['market_sales_override_source']=source
     overrides=market_sales.validate_stock_overrides(st.session_state.get('market_sales_overrides',{}),by_key)
+    price_overrides=market_sales.validate_price_overrides(st.session_state.get('market_sales_price_overrides',{}),by_key)
+    prices=market_sales.effective_prices(prices,by_key,price_overrides)
+    colors=market_sales.applied_price_colors(results,prices,price_overrides)
+    if price_overrides and st.button('직접 수정 가격 초기화',key='market_sales_clear_prices'):
+        st.session_state.pop('market_sales_price_overrides',None)
+        st.session_state.pop('market_sales_edit_error',None)
+        st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
+        st.rerun()
     stocks={market_sales.option_identity(r):market_sales.effective_stock(r,by_key[market_sales.option_identity(r)],automatic,overrides,force_zero=force_zero) for r in rows}
     if force_zero:
-        st.warning('모든 재고 0 적용 중: 변경 재고 전체를 0으로 설정합니다. 가격 재계산을 누르면 자동 재고 설정 및 직접 수정이 다시 가능합니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
+        st.warning('모든 재고 0 적용 중: 변경 재고 전체를 0으로 설정합니다. 추가금액은 계속 수정할 수 있습니다. 가격 재계산을 누르면 자동 재고 설정 및 재고 직접 수정이 다시 가능합니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
     st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다. 고정 판매가는 현재 장보기 재고를 유지합니다.')
-    st.caption('추가금액 색상: 최종 적용 판매가 인상은 하늘색, 인하는 연분홍색. 변경 재고만 0 이상의 정수로 직접 수정할 수 있습니다. 직접 수정값은 자동 설정보다 우선하며 가격 재계산 후에도 유지됩니다.')
-    st.caption('판매 제한·기준 재고 부족은 상태란에서 확인하세요. 직접 재고를 변경해도 가격 제한은 그대로 유지됩니다.')
+    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 추가금액은 기본 판매가 대비 금액이며 허용 범위 내에서 입력하세요. 직접 수정값은 자동 설정보다 우선하며 가격 재계산 후에도 유지됩니다. 새 엑셀을 불러오면 초기화됩니다. 가격 인상·인하는 상태란의 ↑(하늘색)·↓(연분홍색)로 표시합니다.')
+    st.caption('판매 제한·기준 재고 부족은 상태란에서 확인하세요. 직접 가격을 수정해도 판매 제한 및 자동 재고 설정은 그대로 유지됩니다.')
     if st.session_state.get('market_sales_edit_error'):
-        st.error('재고 수정 실패: '+st.session_state['market_sales_edit_error']+' (이전 수량 유지)')
+        st.error('직접 수정 실패: '+st.session_state['market_sales_edit_error']+' (이전 금액·수량 유지)')
     if bulk_products is None:
         st.caption('재고일괄변경 목록을 확인할 수 없어 등록 품목 색상 표시도 건너뜁니다.')
     import hashlib
@@ -1043,13 +1062,13 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
             selected=[r for r in rows if r['category']==c]
             st.markdown(f'**{c}** ({len(selected)}개)')
             if not selected: st.caption('등록된 옵션 없음'); continue
-            df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages,{} if force_zero else overrides)
+            df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages,{} if force_zero else overrides,price_overrides)
             keys=[market_sales.option_identity(r) for r in selected]
             rev=st.session_state.get('market_sales_edit_revision',0)
             signature=hashlib.sha256(json.dumps([source,token,c,keys,df.to_dict('records'),rev,force_zero],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
             widget_key='market_sales_stock_editor_'+signature
-            st.data_editor(_sales_style(df,selected,colors,managed,force_zero=force_zero),hide_index=True,use_container_width=True,num_rows='fixed',height=min(850,38+35*len(df)),key=widget_key,disabled=True if force_zero else ['옵션명','추가금액','현재 재고','상태'],column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65,min_value=0,max_value=99999999,step=1,required=True)},on_change=_sales_stock_edited,args=(widget_key,source,keys,automatic))
-    return results,prices,stocks,token,overrides
+            st.data_editor(_sales_style(df,selected,colors,managed,force_zero=force_zero),hide_index=True,use_container_width=True,num_rows='fixed',height=min(850,38+35*len(df)),key=widget_key,disabled=['옵션명','현재 재고','상태']+(['변경 재고'] if force_zero else []),column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70,min_value=-99999999,max_value=99999999,step=1,required=True),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65,min_value=0,max_value=99999999,step=1,required=True)},on_change=_sales_stock_edited,args=(widget_key,source,keys,automatic,by_key,force_zero))
+    return results,prices,stocks,token,overrides,price_overrides
 
 
 def render_manual_stock(cfg,a):
@@ -1082,7 +1101,7 @@ def render_manual_stock(cfg,a):
     if recalc:
         st.session_state.pop('market_manual_force_zero_source',None)
     if zero:
-        _reset_sales_overrides()
+        _reset_sales_overrides(keep_prices=True)
         st.session_state['market_manual_force_zero_source']=source
     force_zero=st.session_state.get('market_manual_force_zero_source')==source
     rows,header,price_inputs=_read_manual_upload(data,cfg)
@@ -1092,27 +1111,27 @@ def render_manual_stock(cfg,a):
         st.caption('상품 추가·카테고리 변경용 수정양식 저장 실패: '+str(e))
     matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
     if not _sync_sales_catalog(cfg,rows,matcher,source): return
-    results,prices,stocks,token,overrides=_render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,recalc=recalc,force_zero=force_zero)
+    results,prices,stocks,token,overrides,price_overrides=_render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,recalc=recalc,force_zero=force_zero)
     by_key={market_sales.option_identity(r):r for r in results}
     changes=[]
     for r in rows:
         k=market_sales.option_identity(r); calc=by_key[k]; status=calc['status']
-        extra=prices[k]-calc['base'] if k in prices and status not in ('설정 확인 필요','판매 제한') else r['price']
+        extra=market_sales.effective_extra(r,calc,prices)
         stock=stocks[k]
         if extra!=r['price'] or stock!=r['stock']:
             changes.append({'카테고리':r['category'],'옵션명':r['label'],'기존 추가금액':r['price'],'변경 추가금액':extra,'현재 재고':r['stock'],'변경 재고':stock})
     if not changes: st.caption('변경할 가격 또는 재고가 없습니다.'); return
-    if any(r['status']=='설정 확인 필요' for r in results):
-        st.warning('설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격을 유지하고 재고만 0으로 반영합니다.' if force_zero else '설정 확인 필요 상품이 남아 있습니다. 해당 옵션은 기존 가격을 유지하며, 직접 수정한 재고만 변경합니다.')
+    if any(r['status']=='설정 확인 필요' and market_sales.option_identity(r) not in price_overrides for r in results):
+        st.warning('설정 확인 필요 상품이 남아 있습니다. 가격을 직접 수정하지 않은 해당 옵션은 기존 가격을 유지하고 재고만 0으로 반영합니다.' if force_zero else '설정 확인 필요 상품이 남아 있습니다. 가격을 직접 수정하지 않은 해당 옵션은 기존 가격을 유지하며, 직접 수정한 재고만 변경합니다.')
     if not force_zero and any(by_key[k]['status']=='판매 제한' and v>0 for k,v in overrides.items()):
-        st.warning('판매 제한 상품의 재고를 직접 0보다 크게 수정했습니다. 기존 가격으로 판매될 수 있으니 실제 판매 가능 여부를 확인하세요.')
-    fingerprint=hashlib.sha256(json.dumps([token,force_zero,changes,sorted(overrides.items())],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
+        st.warning('판매 제한 상품의 재고를 직접 0보다 크게 수정했습니다. 표에 표시된 가격으로 판매될 수 있으니 실제 판매 가능 여부를 확인하세요.')
+    fingerprint=hashlib.sha256(json.dumps([token,force_zero,changes,sorted(overrides.items()),sorted(price_overrides.items())],ensure_ascii=False,sort_keys=True).encode()).hexdigest()[:20]
     checked=st.checkbox('가격·재고 변경사항과 실제 재고를 확인했습니다.',key='market_combined_confirm_'+fingerprint)
     payload=b''
     # Export only; no Naver write requests from this page.
     wb=load_workbook(io.BytesIO(data))
     try:
-        market_sales.export_price_stock(wb.active,header,rows,results,prices,stocks,force_zero=force_zero,manual_overrides=overrides)
+        market_sales.export_price_stock(wb.active,header,rows,results,prices,stocks,force_zero=force_zero,manual_overrides=overrides,manual_price_overrides=price_overrides)
         out=io.BytesIO(); wb.save(out); payload=out.getvalue()
     except ValueError as e: st.warning(str(e))
     finally: wb.close()

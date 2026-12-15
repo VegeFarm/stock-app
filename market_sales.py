@@ -123,7 +123,7 @@ def option_identity(row):
     return str(row['product']),str(row['id'])
 
 
-def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False,manual_overrides=None):
+def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False,manual_overrides=None, manual_price_overrides=None):
     """One seller-center modification sheet, only changed market parent rows.
 
     Prices are full selling prices, stocks are absolute. No structural edits.
@@ -140,6 +140,8 @@ def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False,m
     if len(source)!=len(rows) or len(calc)!=len(results) or set(source)!=set(calc):
         raise ValueError('원본 옵션과 가격 계산 결과가 일치하지 않습니다.')
     manual_overrides=validate_stock_overrides(manual_overrides or {},source)
+    manual_price_overrides=validate_price_overrides(manual_price_overrides or {},calc)
+    prices=effective_prices(prices,calc,manual_price_overrides)
     if (set(prices)|set(stocks))-set(source): raise ValueError('원본에 없는 옵션입니다.')
     groups=defaultdict(list)
     for r in rows: groups[r['row']].append(r)
@@ -165,9 +167,9 @@ def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False,m
             if result.get('base')!=base or result.get('label')!=r['label']:
                 raise ValueError('가격 계산 기준이 변경되었습니다. 다시 계산하세요.')
             status=result['status']
-            # Price restrictions still protect price edits. Explicit user stock
-            # edits take precedence over automatic stock rules, not price rules.
-            if status not in ('판매 제한','설정 확인 필요'):
+            # Explicit validated price overrides bypass automatic price restrictions
+            # without changing the underlying rule or the stock calculation.
+            if key in manual_price_overrides or status not in ('판매 제한','설정 확인 필요'):
                 target=prices.get(key)
                 if target is not None:
                     new=integer(target,'적용 판매가')
@@ -179,7 +181,7 @@ def export_price_stock(ws,header,rows,results,prices,stocks,*,force_zero=False,m
             if new_stock!=r['stock']: quantities[i]=str(new_stock)
         price_changed=extras!=old_prices; stock_changed=quantities!=old_stocks
         if price_changed and not any(integer(v,'옵션가',-99999999)==0 for v in extras):
-            raise ValueError(group[0]['category']+': 옵션가 0원인 상품이 최소 1개 필요합니다. 가격책정 규칙의 상품별 예외설정에서 기본 판매가와 같은 상품을 지정한 뒤 가격 재계산을 누르세요.')
+            raise ValueError(group[0]['category']+': 옵션가 0원인 상품이 최소 1개 필요합니다. 판매상품 관리 표에서 추가금액을 최소 1개 0원으로 직접 수정하거나 가격책정 규칙을 변경하세요.')
         if price_changed or stock_changed: writes[n]=(extras if price_changed else None,quantities if stock_changed else None)
     if not writes: raise ValueError('가격 또는 재고 변경 대상이 없습니다.')
     for n,(extras,quantities) in writes.items():
@@ -250,12 +252,12 @@ def automatic_prices(results):
     return prices
 
 
-def applied_price_colors(results,prices):
+def applied_price_colors(results,prices,manual_price_overrides=None):
     """Per option, compare the exported price (not the uncapped recommendation)."""
     colors={}
     for r in results:
         key=option_identity(r); target=prices.get(key); current=r.get('current')
-        if r['status'] not in ('정상','상한선 적용') or target is None or current is None:
+        if (key not in (manual_price_overrides or {}) and r['status'] not in ('정상','상한선 적용')) or target is None or current is None:
             colors[key]=''
         else:
             colors[key]='#38BDF8' if target>current else '#F4A6C1' if target<current else ''
@@ -339,3 +341,51 @@ def apply_stock_editor_changes(overrides,edits,keys,automatic):
         if value==automatic[key]: new.pop(key,None)
         else: new[key]=value
     return new
+
+
+def validate_extra(value, calc):
+    """Validate a manual additional amount against the original parent base."""
+    import market_pricing as mp
+    extra=integer(value,'추가금액',-99999999)
+    base=integer(calc.get('base'),'기본 판매가',1)
+    low,high=mp.option_bounds(base)
+    if not low<=base+extra<=high:
+        raise ValueError(f"{calc['label']}: 추가금액은 {low-base:,}~{high-base:,}원 범위여야 합니다. (기본 판매가 {base:,}원)")
+    return extra
+
+
+def validate_price_overrides(overrides, known):
+    if set(overrides)-set(known): raise ValueError('원본에 없는 가격 수정 옵션입니다.')
+    return {key:validate_extra(value,known[key]) for key,value in overrides.items()}
+
+
+def effective_prices(automatic, known, overrides):
+    prices=dict(automatic)
+    for key,extra in validate_price_overrides(overrides,known).items():
+        prices[key]=known[key]['base']+extra
+    return prices
+
+
+def effective_extra(row, calc, prices):
+    key=option_identity(row)
+    return prices[key]-calc['base'] if key in prices else row['price']
+
+
+def apply_sales_editor_changes(stock_overrides, price_overrides, edits, keys, automatic, known, *, force_zero=False):
+    """Apply both editable columns atomically, keyed by parent + option ID."""
+    new_stocks=dict(stock_overrides)
+    new_prices=dict(price_overrides)
+    for index,fields in edits.items():
+        i=integer(index,'행 번호',0,len(keys)-1)
+        if not isinstance(fields,dict) or not set(fields).issubset({'추가금액','변경 재고'}):
+            raise ValueError('추가금액과 변경 재고만 수정할 수 있습니다.')
+        key=keys[i]
+        if '추가금액' in fields:
+            # An explicit choice persists even if it equals the current automatic value.
+            new_prices[key]=validate_extra(fields['추가금액'],known[key])
+        if '변경 재고' in fields:
+            if force_zero: raise ValueError('모든 재고 0 적용 중에는 재고를 수정할 수 없습니다.')
+            value=integer(fields['변경 재고'],'변경 재고')
+            if value==automatic[key]: new_stocks.pop(key,None)
+            else: new_stocks[key]=value
+    return new_stocks,new_prices
