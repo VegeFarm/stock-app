@@ -254,6 +254,18 @@ def downward_allocation(qtys,sizes,unit,maximum):
     return 0,qtys.copy()
 
 
+def minimum_stock(value,cap):
+    """None means always replenish; zero means replenish only at zero stock."""
+    if value is None: return None
+    try:
+        minimum=D(value)
+    except (ValueError,InvalidOperation,TypeError):
+        raise ValueError('최소재고는 빈칸 또는 0 이상의 정수로 입력하세요.') from None
+    if minimum<0 or minimum!=int(minimum) or minimum>cap:
+        raise ValueError('최소재고는 0 이상 최대재고 이하의 정수로 입력하세요.')
+    return int(minimum)
+
+
 def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
     """Change only new normal-stock deltas. Returns copied rows, option increments and notices."""
     changes=[dict(r) for r in changes]; increments={}; notes=[]
@@ -268,8 +280,11 @@ def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
             if not o.get('enabled'): raise ValueError('장보기 옵션 사용 OFF')
             rate=D(r['rate']); cap=D(r['cap']); stock=D(o['stock'])
             if not 0<=rate<=100 or cap<0 or cap!=int(cap) or stock<0 or stock!=int(stock): raise ValueError('배분 비율/최대 재고/현재 재고 오류')
+            minimum=minimum_stock(r.get('min_stock'),cap)
             if stock>=cap or rate==0:
                 notes.append(f'{name}: 배분 없음 (최대 재고 또는 0%)'); continue
+            if minimum is not None and stock>minimum:
+                notes.append(f'{name}: 배분 없음 (현재 {int(stock)}개 > 최소재고 {minimum}개, 일반상품 전체 반영)'); continue
             if D(inputs[name])<=0: continue
             if name in missing: raise ValueError('MAP 미등록 입력값 또는 일반상품 규칙 매칭 누락/중복')
             # Existing matches may include multiple source bases. Never alter those ambiguously.
@@ -364,6 +379,7 @@ def apply_rule_edits(latest,current,edited,names):
     """Validate edited values and use the hidden product identity, never the row number."""
     if list(edited.index)!=list(names) or set(names)!=set(current):
         raise ValueError('상품목록/설정이 변경되었습니다. 다시 확인하세요.')
+    import pandas as pd
     changes={}
     for n in names:
         row=edited.loc[n]
@@ -372,7 +388,12 @@ def apply_rule_edits(latest,current,edited,names):
         rate=D(row['배분비율']); cap=D(row['최대재고'])
         if not 0<=rate<=100 or not 0<=cap<=99999999 or cap!=int(cap):
             raise ValueError('배분 설정값 확인 필요')
-        changes[n]={'enabled':bool(row['사용']),'rate':float(rate),'cap':int(cap),'binding':binding(current[n])}
+        value=row['최소재고']
+        try:
+            minimum=minimum_stock(None if pd.isna(value) or value=='' else value,cap)
+        except ValueError as e:
+            raise ValueError(f'{n}: {e}') from None
+        changes[n]={'enabled':bool(row['사용']),'rate':float(rate),'min_stock':minimum,'cap':int(cap),'binding':binding(current[n])}
     for p in latest['products']:
         if p['name'] in changes: p['allocation']=changes[p['name']]
 
@@ -383,19 +404,21 @@ def render(cfg,a):
     from hashlib import sha256
     from stock import _bulk_ordered_names
     bulk=read_bulk(); matcher=context(a)[0]; links=eligible(bulk,cfg,matcher)
-    st.caption('재고일괄변경 상품목록·순서 자동 연동 · 중복/미등록 장보기 상품 제외 · 최대 재고는 장보기 옵션 개수 기준 · 배분비율은 숫자만 입력하세요.')
+    st.caption('재고일괄변경 상품목록·순서 자동 연동 · 중복/미등록 장보기 상품 제외 · 최소·최대재고는 장보기 옵션 개수 기준 · 배분비율은 숫자만 입력하세요.')
+    st.caption('최소재고 빈칸: 기존처럼 항상 보충 · 0: 품절 시만 보충 · 숫자: 현재 재고가 해당 수량 이하일 때만 보충 (배분비율·최대재고 유지)')
     names=[n for n in _bulk_ordered_names(bulk) if n in links]
     products={p['name']:p for p in bulk['products']}
     rows=[]
     for n in names:
         r=products[n].get('allocation') or {}; o=links[n]
-        rows.append({'장보기 옵션':o['label'],'배분비율':float(r.get('rate',20)),'최대재고':int(r.get('cap',20)),'사용':bool(r.get('enabled') and r.get('binding')==binding(o))})
+        rows.append({'장보기 옵션':o['label'],'배분비율':float(r.get('rate',20)),'최소재고':r.get('min_stock'),'최대재고':int(r.get('cap',20)),'사용':bool(r.get('enabled') and r.get('binding')==binding(o))})
     if not rows: st.info('자동배분 가능한 상품이 없습니다. 재고일괄변경 및 장보기 상품목록을 먼저 저장하세요.'); return
     # Keep product identity in the hidden index; reset the widget if order/binding changes.
     frame=pd.DataFrame(rows,index=pd.Index(names,name='상품명'))
+    frame['최소재고']=frame['최소재고'].astype('Int64')
     signature=sha256(json.dumps([names,rows,[binding(links[n]) for n in names]],ensure_ascii=False).encode()).hexdigest()[:20]
     with st.form('market_allocation_form_'+signature):
-        edited=st.data_editor(frame,hide_index=True,num_rows='fixed',use_container_width=True,disabled=['장보기 옵션','_index'],column_config={'배분비율':st.column_config.NumberColumn('배분비율',min_value=0,max_value=100,step=1,format='%g%%',required=True),'최대재고':st.column_config.NumberColumn('최대재고',min_value=0,max_value=99999999,step=1,format='%d',required=True),'사용':st.column_config.CheckboxColumn('사용',required=True)},key='market_allocation_editor_'+signature)
+        edited=st.data_editor(frame,hide_index=True,num_rows='fixed',use_container_width=True,disabled=['장보기 옵션','_index'],column_config={'배분비율':st.column_config.NumberColumn('배분비율',min_value=0,max_value=100,step=1,format='%g%%',required=True),'최소재고':st.column_config.NumberColumn('최소재고',min_value=0,max_value=99999999,step=1,format='%d',required=False,help='빈칸: 항상 보충 / 0: 품절 시만 / 숫자: 해당 수량 이하일 때 보충'),'최대재고':st.column_config.NumberColumn('최대재고',min_value=0,max_value=99999999,step=1,format='%d',required=True),'사용':st.column_config.CheckboxColumn('사용',required=True)},key='market_allocation_editor_'+signature)
         save=st.form_submit_button('💾 자동배분 규칙 저장',use_container_width=True,type='primary')
     if save:
         latest=read_bulk(); mc=market.load_config(); current=eligible(latest,mc,matcher)
