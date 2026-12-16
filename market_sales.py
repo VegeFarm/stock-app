@@ -281,6 +281,35 @@ def bulk_membership(rows,results,normal,bulk_products,matcher):
     return out
 
 
+def normal_stock_tooltips(rows,results,normal,matcher,managed):
+    """Read-only, same mapped product identity as pricing; no fuzzy or API lookup."""
+    import json
+    import market_pricing as mp
+    def identity(text):
+        name,ok,_=market.market_match(text,matcher)
+        return mp.norm(name) if ok else ''
+    groups=defaultdict(list)
+    refs={str(r['product']):r for r in normal}
+    for r in normal:
+        ident=identity(r['title'])
+        if ident: groups[ident].append(r)
+    by_key={option_identity(r):r for r in results}
+    out={}
+    for row in rows:
+        key=option_identity(row)
+        if not managed.get(key,False): continue
+        calc=by_key.get(key,{})
+        ref=refs.get(str(calc.get('reference_id') or calc.get('stock_reference_id') or ''))
+        ident=identity(row['label'])
+        candidates=groups.get(ident,[]) if ident else []
+        if not candidates and ref is not None and (not ident or identity(ref['title'])==ident):
+            candidates=groups.get(identity(ref['title']),[]) or [ref]
+        items=[{'title':str(r['title']),'stock':r.get('stock')} for r in candidates]
+        message='' if items else '연결된 일반상품 없음 (상품명 매칭 확인 필요)'
+        out[key]=json.dumps({'items':items,'message':message},ensure_ascii=False)
+    return out
+
+
 def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=None):
     """Return (stocks, shortages) for this manual workbook; no API writes.
 

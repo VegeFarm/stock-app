@@ -984,40 +984,81 @@ def _sales_frame(selected,matcher,prices=None,results=None,stocks=None,shortages
             display_status=' · '.join(v for v in (display_status,'직접 수정') if v)
         if key in (price_overrides or {}):
             display_status=' · '.join(v for v in (display_status,'가격 직접 수정') if v)
-        # Streamlit does not render Styler colors on editable cells. Keep the
-        # price direction visible in the read-only status cell instead.
-        if extra!=r['price']:
-            display_status=' · '.join(v for v in (display_status,'↑ 인상' if extra>r['price'] else '↓ 인하') if v)
         records.append({'옵션명':r['label'],'추가금액':extra,'현재 재고':r['stock'],'변경 재고':(stocks or {}).get(key,0 if status=='판매 제한' else r['stock']),**({'상태':display_status} if results is not None else {})})
     return pd.DataFrame(records)
 
 
-def _sales_style(df,selected,colors,managed,*,force_zero=False):
-    def style_row(r):
-        key=market_sales.option_identity(selected[r.name])
-        color=colors.get(key,'')
-        return [
-            'color: #16A34A; font-weight: bold' if c=='옵션명' and managed.get(key,False) else
-            'color: #DC2626; font-weight: bold' if c=='변경 재고' and (force_zero or str(r.get('상태','')).split(' · ')[0] in ('판매 제한','기준 재고 부족')) else
-            'color: '+color if c=='상태' and color else ''
-            for c in df.columns]
-    return df.style.apply(style_row,axis=1)
+def _sales_grid_frame(df,selected,managed,tooltips,*,force_zero=False):
+    """Hidden display metadata is never used to write Excel or calculate stock."""
+    frame=df.copy()
+    keys=[market_sales.option_identity(r) for r in selected]
+    frame['_row_id']=[str(r['product'])+':'+str(r['id']) for r in selected]
+    frame['_managed']=[bool(managed.get(k,False)) for k in keys]
+    frame['_old_extra']=[int(r['price']) for r in selected]
+    frame['_stock_warning']=[bool(force_zero or str(v).split(' · ')[0] in ('판매 제한','기준 재고 부족')) for v in df['상태']]
+    frame['_tooltip']=[tooltips.get(k,'') for k in keys]
+    return frame
 
 
-def _sales_stock_edited(widget_key,source,keys,automatic,known,force_zero):
-    if st.session_state.get('market_sales_override_source')!=source: return
-    try:
-        edits=st.session_state[widget_key].get('edited_rows',{})
-        stock_edits,price_edits=market_sales.apply_sales_editor_changes(
-            st.session_state.get('market_sales_overrides',{}),
-            st.session_state.get('market_sales_price_overrides',{}),edits,keys,automatic,known,force_zero=force_zero)
-        st.session_state['market_sales_overrides']=stock_edits
-        st.session_state['market_sales_price_overrides']=price_edits
-        st.session_state.pop('market_sales_edit_error',None)
-    except (ValueError,TypeError,KeyError) as e:
-        st.session_state['market_sales_edit_error']=str(e)
-    # Each accepted/rejected edit gets a clean baseline; don't replay old row deltas.
-    st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
+def _sales_grid_edits(original,returned):
+    """Compare by stable option ID, not the grid's current sorting or row index."""
+    if returned is None: return {}
+    if not isinstance(returned,pd.DataFrame): returned=pd.DataFrame(returned)
+    required=['_row_id','추가금액','변경 재고']
+    if any(c not in returned for c in required): raise ValueError('표의 수정 데이터 형식 오류')
+    ids=returned['_row_id'].astype(str)
+    if ids.duplicated().any() or set(ids)!=set(original['_row_id']):
+        raise ValueError('표의 상품 연결 정보가 변경되었습니다.')
+    lookup=returned.assign(_row_id=ids).set_index('_row_id')
+    edits={}
+    for i,(_,row) in enumerate(original.iterrows()):
+        updated=lookup.loc[row['_row_id']]
+        fields={}
+        for field in required[1:]:
+            value=market_sales.integer(updated[field],field,-99999999 if field=='추가금액' else 0)
+            if value!=int(row[field]): fields[field]=value
+        if fields: edits[i]=fields
+    return edits
+
+
+def _show_sales_grid(frame,widget_key,*,force_zero=False):
+    from st_aggrid import AgGrid, JsCode, GridUpdateMode, DataReturnMode
+    # JsCode is fixed application code; workbook text enters via textContent only.
+    tooltip=JsCode("""class StockTooltip {
+      init(params) {
+        const root=document.createElement('div'); this.root=root;
+        Object.assign(root.style,{background:'#fff',color:'#262730',border:'1px solid #d6d9df',borderRadius:'7px',padding:'9px 12px',boxShadow:'0 3px 12px #0002',fontSize:'12px',minWidth:'150px',maxWidth:'320px',maxHeight:'300px',overflow:'auto',whiteSpace:'normal'});
+        const head=document.createElement('div'); head.textContent='일반상품 현재 재고'; head.style.fontWeight='700'; root.appendChild(head);
+        const sub=document.createElement('div'); sub.textContent='불러온 엑셀 기준'; Object.assign(sub.style,{color:'#737783',fontSize:'11px',margin:'3px 0 7px'}); root.appendChild(sub);
+        let data; try {data=JSON.parse(params.value);} catch(e){data={message:'재고 확인 필요',items:[]};}
+        if (data.message) {const msg=document.createElement('div'); msg.textContent=data.message; root.appendChild(msg);}
+        for (const item of (data.items||[])) {
+          const line=document.createElement('div'); Object.assign(line.style,{display:'flex',justifyContent:'space-between',gap:'12px',borderTop:'1px solid #eceef1',padding:'5px 0'});
+          const name=document.createElement('span'); name.textContent=item.title; name.style.overflowWrap='anywhere';
+          const qty=document.createElement('span'); qty.textContent=item.stock==null?'확인 불가':Number(item.stock).toLocaleString('ko-KR')+'개'; Object.assign(qty.style,{fontWeight:'600',whiteSpace:'nowrap'});
+          line.append(name,qty); root.appendChild(line);
+        }
+      }
+      getGui(){return this.root;}
+    }""")
+    fmt=JsCode("""function(p){return p.value==null?'':Number(p.value).toLocaleString('ko-KR');}""")
+    parser=JsCode("""function(p){const s=String(p.newValue==null?'':p.newValue).trim().replace(/,/g,''); if (!/^-?[0-9]+$/.test(s)) return p.oldValue; const n=Number(s); if(!Number.isSafeInteger(n)||n>99999999||n<(p.colDef.field==='추가금액'?-99999999:0)) return p.oldValue; return n;}""")
+    name_style=JsCode("""function(p){return p.data._managed?{color:'#16A34A',fontWeight:'700',cursor:'help'}:{color:'inherit',fontWeight:'400',cursor:'default'};}""")
+    price_style=JsCode("""function(p){const n=Number(p.value),old=Number(p.data._old_extra);return {textAlign:'right',color:n>old?'#38BDF8':n<old?'#F4A6C1':'inherit',fontWeight:n!==old?'700':'400'};}""")
+    current_style=JsCode("""function(p){const low=p.data._managed&&p.value!=null&&Number(p.value)<=3;return {textAlign:'right',color:low?'#EA580C':'inherit',fontWeight:low?'700':'400'};}""")
+    changed_style=JsCode("""function(p){return {textAlign:'right',color:p.data._stock_warning?'#DC2626':'inherit',fontWeight:p.data._stock_warning?'700':'400'};}""")
+    number={'cellDataType':False,'valueFormatter':fmt,'type':'numericColumn'}
+    editable={**number,'editable':True,'cellEditor':'agTextCellEditor','valueParser':parser}
+    columns=[
+        {'field':'옵션명','flex':2,'minWidth':115,'cellStyle':name_style,'tooltipValueGetter':JsCode("function(p){return p.data._managed?p.data._tooltip:null;}"),'tooltipComponent':tooltip},
+        {'field':'추가금액','width':76,'minWidth':70,**editable,'cellStyle':price_style},
+        {'field':'현재 재고','width':72,'minWidth':65,**number,'cellStyle':current_style},
+        {'field':'변경 재고','width':72,'minWidth':65,**editable,'editable':not force_zero,'cellStyle':changed_style},
+        {'field':'상태','flex':1,'minWidth':100},
+    ]
+    columns.extend({'field':c,'hide':True,'lockVisible':True,'suppressColumnsToolPanel':True} for c in frame.columns if c.startswith('_'))
+    options={'columnDefs':columns,'defaultColDef':{'editable':False,'resizable':True,'sortable':True,'suppressMovable':True,'suppressHeaderMenuButton':True},'getRowId':JsCode('function(p){return p.data._row_id;}'),'rowHeight':35,'headerHeight':35,'tooltipShowDelay':0,'tooltipHideDelay':60000,'tooltipMouseTrack':False,'stopEditingWhenCellsLoseFocus':True,'suppressContextMenu':True,'animateRows':False}
+    return AgGrid(frame,gridOptions=options,height=min(850,38+35*len(frame)),theme='streamlit',key=widget_key,update_mode=GridUpdateMode.VALUE_CHANGED,update_on=['cellValueChanged'],data_return_mode=DataReturnMode.AS_INPUT,allow_unsafe_jscode=True,enable_enterprise_modules=False,try_to_convert_back_to_original_types=False)
 
 
 def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=False,force_zero=False):
@@ -1050,13 +1091,15 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     if force_zero:
         st.warning('모든 재고 0 적용 중: 변경 재고 전체를 0으로 설정합니다. 추가금액은 계속 수정할 수 있습니다. 가격 재계산을 누르면 자동 재고 설정 및 재고 직접 수정이 다시 가능합니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
     st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다. 고정 판매가는 현재 장보기 재고를 유지합니다.')
-    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 추가금액은 기본 판매가 대비 금액이며 허용 범위 내에서 입력하세요. 직접 수정값은 자동 설정보다 우선하며 가격 재계산 후에도 유지됩니다. 새 엑셀을 불러오면 초기화됩니다. 가격 인상·인하는 상태란의 ↑(하늘색)·↓(연분홍색)로 표시합니다.')
+    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 직접 수정값은 가격 재계산 후에도 유지됩니다. 추가금액 숫자: 인상 하늘색 · 인하 연분홍색. 등록 품목 현재 재고 3개 이하: 주황색. 초록색 옵션명에 마우스를 올리면 일반상품 재고(불러온 엑셀 기준)를 확인할 수 있습니다.')
     st.caption('판매 제한·기준 재고 부족은 상태란에서 확인하세요. 직접 가격을 수정해도 판매 제한 및 자동 재고 설정은 그대로 유지됩니다.')
     if st.session_state.get('market_sales_edit_error'):
         st.error('직접 수정 실패: '+st.session_state['market_sales_edit_error']+' (이전 금액·수량 유지)')
     if bulk_products is None:
         st.caption('재고일괄변경 목록을 확인할 수 없어 등록 품목 색상 표시도 건너뜁니다.')
     import hashlib
+    tooltips=market_sales.normal_stock_tooltips(rows,results,normal,matcher,managed)
+    pending=[]; grid_error=None
     for c,col in zip(market.CATEGORIES,st.columns(3)):
         with col:
             selected=[r for r in rows if r['category']==c]
@@ -1065,9 +1108,30 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
             df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages,{} if force_zero else overrides,price_overrides)
             keys=[market_sales.option_identity(r) for r in selected]
             rev=st.session_state.get('market_sales_edit_revision',0)
-            signature=hashlib.sha256(json.dumps([source,token,c,keys,df.to_dict('records'),rev,force_zero],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
-            widget_key='market_sales_stock_editor_'+signature
-            st.data_editor(_sales_style(df,selected,colors,managed,force_zero=force_zero),hide_index=True,use_container_width=True,num_rows='fixed',height=min(850,38+35*len(df)),key=widget_key,disabled=['옵션명','현재 재고','상태']+(['변경 재고'] if force_zero else []),column_config={'추가금액':st.column_config.NumberColumn(format='%,d',width=70,min_value=-99999999,max_value=99999999,step=1,required=True),'현재 재고':st.column_config.NumberColumn(format='%,d',width=65),'변경 재고':st.column_config.NumberColumn(format='%,d',width=65,min_value=0,max_value=99999999,step=1,required=True)},on_change=_sales_stock_edited,args=(widget_key,source,keys,automatic,by_key,force_zero))
+            frame=_sales_grid_frame(df,selected,managed,tooltips,force_zero=force_zero)
+            signature=hashlib.sha256(json.dumps([source,token,c,keys,frame.to_dict('records'),rev,force_zero],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
+            widget_key='market_sales_stock_grid_'+signature
+            response=_show_sales_grid(frame,widget_key,force_zero=force_zero)
+            try:
+                edits=_sales_grid_edits(frame,response.data)
+                if edits: pending.append((keys,edits))
+            except (ValueError,TypeError,KeyError) as exc:
+                grid_error=str(exc)
+    # Process all categories before export. On any invalid edit, retain the
+    # previous authoritative values and remount the grid with a fresh baseline.
+    if pending or grid_error:
+        try:
+            if grid_error: raise ValueError(grid_error)
+            new_stocks=dict(overrides); new_prices=dict(price_overrides)
+            for keys,edits in pending:
+                new_stocks,new_prices=market_sales.apply_sales_editor_changes(new_stocks,new_prices,edits,keys,automatic,by_key,force_zero=force_zero)
+            st.session_state['market_sales_overrides']=new_stocks
+            st.session_state['market_sales_price_overrides']=new_prices
+            st.session_state.pop('market_sales_edit_error',None)
+        except (ValueError,TypeError,KeyError) as exc:
+            st.session_state['market_sales_edit_error']=str(exc)
+        st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
+        st.rerun()
     return results,prices,stocks,token,overrides,price_overrides
 
 
