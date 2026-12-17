@@ -503,13 +503,13 @@ def _catalog_source_note(source):
 
 
 def _catalog_batch_download(cfg,matcher,data,operation,entries):
-    names={'add':'상품추가','delete':'상품삭제','move':'카테고리변경'}
+    names={'add':'상품추가','delete':'상품삭제','move':'카테고리변경','reorder':'상품순서변경'}
     name=names[operation]
     payload=b''; confirmed=False; filename=f'천원의장보기_{name}_수정양식.xlsx'
-    label='카테고리 변경 수정엑셀 다운로드' if operation=='move' else '수정엑셀 다운로드'
+    label={'move':'카테고리 변경 수정엑셀 다운로드','reorder':'순서 변경 수정엑셀 다운로드'}.get(operation,'수정엑셀 다운로드')
     if data and entries:
         try:
-            payload,info=catalog_edit.export_batch(data,cfg,operation,entries,matcher)
+            payload,info=(catalog_edit.export_reorder(data,cfg,entries) if operation=='reorder' else catalog_edit.export_batch(data,cfg,operation,entries,matcher))
             st.caption(f"선택 {info['count']}개 · 수정 대상 카테고리 {info['parents']}개")
             if info['step']=='zero':
                 filename=f'천원의장보기_{name}준비_재고0.xlsx'
@@ -517,6 +517,8 @@ def _catalog_batch_download(cfg,matcher,data,operation,entries):
                 st.warning(f"선택한 옵션 중 재고가 남은 {info['zero_count']}개를 먼저 0으로 적용하세요. 상품목록 관리에서 최신 수정양식을 다시 불러온 후 같은 선택으로 구성 변경 엑셀을 다운로드할 수 있습니다.")
             elif operation in ('delete','move'):
                 st.warning('삭제/이동용 수정양식은 검증용입니다. 네이버가 기존 옵션번호 생략을 실제 삭제로 처리하는지는 미확인입니다. 업로드 후 확인하고 필요하면 판매자센터에서 직접 삭제하세요.')
+            if operation=='reorder':
+                st.info('옵션번호별 재고·추가금액·사용여부를 원본 엑셀 그대로 유지합니다. 주문 발생 후 이전 엑셀을 사용하면 재고가 덮어써질 수 있으니 최신 수정양식을 사용하세요. 네이버 반영 후 실제 옵션번호와 재고를 확인하세요.')
             if info['step']!='zero':
                 st.caption('변경 대상 카테고리의 표시 번호는 1번부터 다시 정렬됩니다. 기존 옵션의 고유번호는 유지됩니다.')
             st.caption('다운로드만으로 저장된 상품목록이 바뀌지 않습니다. 실제 반영 후 최신 엑셀을 불러오세요.')
@@ -580,41 +582,120 @@ def _render_catalog_add(cfg,matcher):
         _catalog_batch_download(cfg,matcher,data,code,entries)
 
 
+def _reorder_position(state,cat,option_id,position):
+    ids=state['orders'][cat]
+    if option_id not in ids or not 0<=position<len(ids): return
+    old=ids.index(option_id)
+    if old==position: return
+    ids.insert(position,ids.pop(old))
+    state['order_epoch']+=1
+    state['order_last']=(cat,option_id)
+
+
+def _reorder_select(state,cat,option_id,key):
+    _reorder_position(state,cat,option_id,int(st.session_state[key])-1)
+
+
+def _reset_reorder(state):
+    state['orders'].clear()
+    state['order_epoch']+=1
+    state['order_last']=None
+
+
+def _render_catalog_reorder(cfg,matcher,data,state,available):
+    # State is keyed by the complete source revision so a newly imported
+    # catalog/template cannot accidentally reuse an obsolete permutation.
+    revision=_catalog_edit_fingerprint(data or b'',cfg['categories'],cfg['options'])
+    if state.get('order_revision')!=revision:
+        state.update(order_revision=revision,orders={},order_epoch=0,order_last=None)
+    source_rows=catalog_edit.validate_edit_upload(data,cfg) if data else cfg['options']
+    originals={c:catalog_edit.ordered_options(r for r in source_rows if r['category']==c) for c in available}
+    available=[c for c in available if originals[c]]
+    if not available:
+        st.caption('저장된 상품목록이 없습니다.'); return
+    cat=st.selectbox('카테고리 선택',available,key='market_reorder_category_'+revision)
+    for c in available:
+        state['orders'].setdefault(c,[str(r['id']) for r in originals[c]])
+    ids=state['orders'][cat]; rows={str(r['id']):r for r in originals[cat]}
+    st.caption('이동 위치를 직접 선택하거나 위·아래 버튼으로 순서를 조정하세요.')
+    head=st.columns([1,5,2,2]); head[0].caption('순서'); head[1].caption('상품명'); head[2].caption('이동 위치'); head[3].caption('순서 이동')
+    for i,option_id in enumerate(ids):
+        token=_choice_token((cat,option_id))
+        key=f"market_reorder_{revision}_{state['order_epoch']}_{token}"
+        cols=st.columns([1,5,2,2]); cols[0].write(str(i+1))
+        name=market.option_text(rows[option_id]['label'])
+        if state.get('order_last')==(cat,option_id): cols[1].markdown(':green[**'+name+'**]')
+        else: cols[1].write(name)
+        with cols[2]:
+            st.selectbox('이동 위치',list(range(1,len(ids)+1)),index=i,key=key,label_visibility='collapsed',on_change=_reorder_select,args=(state,cat,option_id,key))
+        with cols[3]:
+            up,down=st.columns(2)
+            up.button('↑',key=key+'_up',disabled=i==0,on_click=_reorder_position,args=(state,cat,option_id,i-1),help='한 칸 위로')
+            down.button('↓',key=key+'_down',disabled=i==len(ids)-1,on_click=_reorder_position,args=(state,cat,option_id,i+1),help='한 칸 아래로')
+    entries=[]; count=0
+    for c in available:
+        original=[str(r['id']) for r in originals[c]]; desired=state['orders'][c]
+        if original!=desired:
+            entries.append((c,list(desired)))
+            count+=sum(a!=b for a,b in zip(original,desired))
+    st.markdown('---')
+    left,right=st.columns([3,1]); left.markdown(f'**전체 순서 변경 예정 ({count}개 상품 · {len(entries)}개 카테고리)**')
+    right.button('변경 초기화',key='market_reorder_reset',on_click=_reset_reorder,args=(state,))
+    for c,desired in entries:
+        original=[str(r['id']) for r in originals[c]]
+        st.caption(f'{c} · {sum(a!=b for a,b in zip(original,desired))}개 상품 위치 변경')
+    _catalog_batch_download(cfg,matcher,data,'reorder',entries)
+
+
 def _render_catalog_move(cfg,matcher):
     with st.expander('카테고리 변경',expanded=False):
         available=[c for c in market.CATEGORIES if c in cfg['categories']]
-        if len(available)<2 or not cfg['options']:
-            st.caption('두 개 이상의 카테고리와 저장된 상품목록이 필요합니다.'); return
+        if not available or not cfg['options']:
+            st.caption('카테고리와 저장된 상품목록이 필요합니다.'); return
         state=_catalog_edit_state(cfg)
+        operations=['카테고리 이동','상품 순서 변경']
+        if hasattr(st,'segmented_control'):
+            operation=st.segmented_control('작업 선택',operations,default=operations[0],label_visibility='collapsed',key='market_catalog_move_operation')
+        else:
+            operation=st.radio('작업 선택',operations,horizontal=True,label_visibility='collapsed',key='market_catalog_move_operation')
+        if operation is None: return
         data=_catalog_source_note(_catalog_edit_source(cfg))
-        current=state['filters'].get('move',available[0]); current=current if current in available else available[0]
-        ck=_catalog_widget(state,'filter','move',current)
-        cat=st.selectbox('현재 카테고리 선택',available,key=ck,on_change=_store_widget,args=(ck,state['filters'],'move'))
-        options=sorted(cfg['options'],key=lambda r:(market.option_text(r['label']),r['category'],r['id']))
-        hdr=st.columns(2); hdr[0].caption('옵션명'); hdr[1].caption('변경할 카테고리')
-        for r in options:
-            if r['category']!=cat: continue
-            token=_choice_token(market.option_key(r)); target=state['moves'].get(token,cat)
-            key=_catalog_widget(state,'moves',token,target)
-            left,right=st.columns(2)
-            if target!=cat: left.markdown(':green[**'+market.option_text(r['label'])+'**]')
-            else: left.write(market.option_text(r['label']))
-            with right:
-                st.selectbox('변경할 카테고리',available,key=key,label_visibility='collapsed',on_change=_store_widget,args=(key,state['moves'],token))
-        # Preserve the user's selection order across categories; selecting the
-        # original category cancels that move. Final destinations are resolved together.
-        by_token={_choice_token(market.option_key(r)):r for r in options}
-        chosen=[(by_token[token],target,token) for token,target in state['moves'].items()
-                if token in by_token and target in available and target!=by_token[token]['category']]
-        entries=[(market.option_key(r),target) for r,target,_ in chosen]
-        st.markdown('---')
-        left,right=st.columns([3,1]); left.markdown(f'**전체 변경 예정 상품 ({len(entries)}개)**')
-        right.button('변경 초기화',key='market_batch_move_clear',on_click=_clear_choices,args=(state,'moves'))
-        if not chosen: st.caption('변경 예정 상품이 없습니다.')
-        for r,target,token in chosen:
-            left,right=st.columns([5,1]); left.write(f"{market.option_text(r['label'])} · {r['category']} → {target}")
-            right.button('취소',key='market_batch_move_cancel_'+token,on_click=_cancel_move,args=(state,token))
-        _catalog_batch_download(cfg,matcher,data,'move',entries)
+        if operation=='상품 순서 변경':
+            _render_catalog_reorder(cfg,matcher,data,state,available); return
+        if len(available)<2:
+            st.caption('카테고리 이동에는 두 개 이상의 카테고리가 필요합니다.'); return
+        _render_catalog_move_controls(cfg,matcher,data,state,available)
+
+
+def _render_catalog_move_controls(cfg,matcher,data,state,available):
+    current=state['filters'].get('move',available[0]); current=current if current in available else available[0]
+    ck=_catalog_widget(state,'filter','move',current)
+    cat=st.selectbox('현재 카테고리 선택',available,key=ck,on_change=_store_widget,args=(ck,state['filters'],'move'))
+    options=sorted(cfg['options'],key=lambda r:(market.option_text(r['label']),r['category'],r['id']))
+    hdr=st.columns(2); hdr[0].caption('옵션명'); hdr[1].caption('변경할 카테고리')
+    for r in options:
+        if r['category']!=cat: continue
+        token=_choice_token(market.option_key(r)); target=state['moves'].get(token,cat)
+        key=_catalog_widget(state,'moves',token,target)
+        left,right=st.columns(2)
+        if target!=cat: left.markdown(':green[**'+market.option_text(r['label'])+'**]')
+        else: left.write(market.option_text(r['label']))
+        with right:
+            st.selectbox('변경할 카테고리',available,key=key,label_visibility='collapsed',on_change=_store_widget,args=(key,state['moves'],token))
+    # Preserve the user's selection order across categories; selecting the
+    # original category cancels that move. Final destinations are resolved together.
+    by_token={_choice_token(market.option_key(r)):r for r in options}
+    chosen=[(by_token[token],target,token) for token,target in state['moves'].items()
+            if token in by_token and target in available and target!=by_token[token]['category']]
+    entries=[(market.option_key(r),target) for r,target,_ in chosen]
+    st.markdown('---')
+    left,right=st.columns([3,1]); left.markdown(f'**전체 변경 예정 상품 ({len(entries)}개)**')
+    right.button('변경 초기화',key='market_batch_move_clear',on_click=_clear_choices,args=(state,'moves'))
+    if not chosen: st.caption('변경 예정 상품이 없습니다.')
+    for r,target,token in chosen:
+        left,right=st.columns([5,1]); left.write(f"{market.option_text(r['label'])} · {r['category']} → {target}")
+        right.button('취소',key='market_batch_move_cancel_'+token,on_click=_cancel_move,args=(state,token))
+    _catalog_batch_download(cfg,matcher,data,'move',entries)
 
 
 def render_pricing(cfg,a):

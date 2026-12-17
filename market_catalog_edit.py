@@ -335,3 +335,68 @@ def export_batch(data,cfg,operation,entries,matcher):
         _trim(ws,header,cols,keep)
         return _bytes(wb),{'step':step,'count':len(entries),'parents':len(keep),'zero_count':len(zero_keys)}
     finally: wb.close()
+
+
+def ordered_options(rows):
+    """Use the displayed ordinal (numeric, not lexicographic) when unambiguous."""
+    rows=list(rows)
+    numbers=[re.match(r'^\s*(\d+)\s*[.)]',r['label']) for r in rows]
+    if all(numbers) and len({int(m.group(1)) for m in numbers})==len(rows):
+        return [r for _,r in sorted(zip([int(m.group(1)) for m in numbers],rows),key=lambda x:x[0])]
+    return rows
+
+
+def export_reorder(data,cfg,entries):
+    """Same-parent permutation only. Never add/delete options or zero stock.
+
+    entries: (category, ordered option IDs), one entry per changed category.
+    All per-option values are moved together using the original workbook cells.
+    """
+    wb,ws,header,cols,rows=_open(data,cfg)
+    try:
+        if _signature(rows)!=_signature(cfg['options']): raise ValueError('상품목록과 수정양식 불일치')
+        if not entries: raise ValueError('순서를 변경할 상품이 없습니다.')
+        keep=set(); count=0; seen=set(); expected={}
+        fields=('옵션번호','옵션값','옵션가','옵션 재고수량','옵션 사용여부')
+        for category,ids in entries:
+            p=cfg['categories'].get(category)
+            if not p or p in seen: raise ValueError('카테고리 선택이 잘못되었거나 중복되었습니다.')
+            seen.add(p)
+            current=ordered_options(r for r in rows if r['product']==p)
+            by_id={str(r['id']):r for r in current}; ids=[str(i) for i in ids]
+            original=[str(r['id']) for r in current]
+            if not current or len(ids)!=len(original) or set(ids)!=set(original):
+                raise ValueError('옵션번호가 누락되거나 중복되었습니다. 다시 선택하세요.')
+            if ids==original: continue
+            desired=_renumber(ms.snapshot([by_id[i] for i in ids]))
+            # No name/spec changes beyond the ordinal, and no altered option data.
+            for r in desired:
+                old=by_id[r['id']]
+                if market.option_text(old['label'])!=market.option_text(r['label']):
+                    raise ValueError('상품명 또는 규격이 변경되었습니다.')
+            n=current[0]['row']
+            # Unknown multiline option columns may also be index-aligned. Fail
+            # closed instead of silently assigning metadata to the wrong option.
+            for name,col in cols.items():
+                if name.startswith('옵션') and name not in fields:
+                    value=ws.cell(n,col).value
+                    if value is not None and len(market.lines(value))>1:
+                        raise ValueError(f'추가 옵션 열({name})의 순서 연동 확인이 필요합니다.')
+            for name in fields:
+                cell=ws.cell(n,cols[name]); values=market.lines(cell.value)
+                if len(values)!=len(current): raise ValueError(f'{name}: 옵션 행 길이 불일치')
+                reordered=[values[by_id[i]['index']] for i in ids] if name!='옵션값' else [r['label'] for r in desired]
+                cell.value='\n'.join(reordered)
+            keep.add(n); expected[p]=desired
+            count+=sum(a!=b for a,b in zip(original,ids))
+        if not keep: raise ValueError('변경된 순서가 없습니다.')
+        _trim(ws,header,cols,keep)
+        # Reparse the draft and verify exact ID/name/stock/price/enable alignment.
+        check_cfg={'categories':{c:p for c,p in cfg['categories'].items() if p in expected}}
+        checked,_=market.excel_options(ws,header,check_cfg)
+        ms.excel_prices(ws,header,checked)
+        for p,desired in expected.items():
+            if ms.snapshot([r for r in checked if r['product']==p])!=desired:
+                raise ValueError('순서 변경 후 재고/옵션 정보 검증 실패. 다운로드를 중단합니다.')
+        return _bytes(wb),{'step':'reorder','count':count,'parents':len(keep),'zero_count':0}
+    finally: wb.close()

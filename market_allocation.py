@@ -78,6 +78,19 @@ def groups(products,options,matcher):
 def binding(o): return [str(o['product']),str(o['id']),str(o['label'])]
 
 
+def _binding_identity(value):
+    # Only the leading display ordinal is ignored; ID, actual name, origin
+    # and specification must still match. Existing saved bindings remain valid.
+    if not isinstance(value,(list,tuple)) or len(value)!=3: return None
+    import re
+    return (str(value[0]),str(value[1]),re.sub(r'^\s*\d+\s*[.)]\s*','',str(value[2])).strip())
+
+
+def binding_matches(a,b):
+    identity=_binding_identity(a)
+    return identity is not None and identity==_binding_identity(b)
+
+
 def eligible(cfg,mc,matcher):
     g=groups(cfg['products'],mc['options'],matcher)
     return {n:os[0] for n,os in g.items() if len(os)==1}
@@ -88,7 +101,7 @@ def sync(cfg,mc,matcher):
     links=eligible(cfg,mc,matcher); changed=False
     for p in cfg['products']:
         r=p.get('allocation'); o=links.get(p['name'])
-        if isinstance(r,dict) and r.get('enabled') and (not o or r.get('binding')!=binding(o)):
+        if isinstance(r,dict) and r.get('enabled') and (not o or not binding_matches(r.get('binding'),binding(o))):
             r['enabled']=False; changed=True
     return changed
 
@@ -275,7 +288,7 @@ def plan(cfg,mc,options,changes,inputs,ctx,missing=()):
         if not r.get('enabled') or not inputs.get(name): continue
         try:
             o=saved.get(name); matches=live.get(name,[])
-            if not o or len(matches)!=1 or binding(o)!=binding(matches[0]) or r.get('binding')!=binding(o): raise ValueError('장보기 옵션 미매칭/중복/변경 — 규칙 재확인')
+            if not o or len(matches)!=1 or not binding_matches(binding(o),binding(matches[0])) or not binding_matches(r.get('binding'),binding(o)): raise ValueError('장보기 옵션 미매칭/중복/변경 — 규칙 재확인')
             o=matches[0]
             if not o.get('enabled'): raise ValueError('장보기 옵션 사용 OFF')
             rate=D(r['rate']); cap=D(r['cap']); stock=D(o['stock'])
@@ -411,7 +424,7 @@ def render(cfg,a):
     rows=[]
     for n in names:
         r=products[n].get('allocation') or {}; o=links[n]
-        rows.append({'장보기 옵션':o['label'],'배분비율':float(r.get('rate',20)),'최소재고':r.get('min_stock'),'최대재고':int(r.get('cap',20)),'사용':bool(r.get('enabled') and r.get('binding')==binding(o))})
+        rows.append({'장보기 옵션':o['label'],'배분비율':float(r.get('rate',20)),'최소재고':r.get('min_stock'),'최대재고':int(r.get('cap',20)),'사용':bool(r.get('enabled') and binding_matches(r.get('binding'),binding(o)))})
     if not rows: st.info('자동배분 가능한 상품이 없습니다. 재고일괄변경 및 장보기 상품목록을 먼저 저장하세요.'); return
     # Keep product identity in the hidden index; reset the widget if order/binding changes.
     frame=pd.DataFrame(rows,index=pd.Index(names,name='상품명'))
