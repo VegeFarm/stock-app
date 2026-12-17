@@ -613,11 +613,22 @@ def _render_catalog_reorder(cfg,matcher,data,state,available):
     available=[c for c in available if originals[c]]
     if not available:
         st.caption('저장된 상품목록이 없습니다.'); return
-    cat=st.selectbox('카테고리 선택',available,key='market_reorder_category_'+revision)
+    category_key='market_reorder_category_'+revision
+    current=state.get('order_category',available[0])
+    if current not in available: current=available[0]
+    if category_key not in st.session_state: st.session_state[category_key]=current
+    cat=st.selectbox('카테고리 선택',available,key=category_key,on_change=_store_widget,args=(category_key,state,'order_category'))
+    state['order_category']=cat
     for c in available:
         state['orders'].setdefault(c,[str(r['id']) for r in originals[c]])
     ids=state['orders'][cat]; rows={str(r['id']):r for r in originals[cat]}
     st.caption('이동 위치를 직접 선택하거나 위·아래 버튼으로 순서를 조정하세요.')
+    # Scope compact button styling to the two arrow buttons only.
+    st.markdown("""<style>
+    [class*="st-key-market_reorder_buttons_"] [data-testid="stHorizontalBlock"] {gap:4px !important;justify-content:flex-start !important;flex-wrap:nowrap !important;}
+    [class*="st-key-market_reorder_buttons_"] [data-testid="stHorizontalBlock"] > div {flex:0 0 auto !important;width:auto !important;min-width:0 !important;}
+    [class*="st-key-market_reorder_buttons_"] button {min-width:2rem !important;padding:0.15rem 0.4rem !important;}
+    </style>""",unsafe_allow_html=True)
     head=st.columns([1,5,2,2]); head[0].caption('순서'); head[1].caption('상품명'); head[2].caption('이동 위치'); head[3].caption('순서 이동')
     for i,option_id in enumerate(ids):
         token=_choice_token((cat,option_id))
@@ -629,9 +640,10 @@ def _render_catalog_reorder(cfg,matcher,data,state,available):
         with cols[2]:
             st.selectbox('이동 위치',list(range(1,len(ids)+1)),index=i,key=key,label_visibility='collapsed',on_change=_reorder_select,args=(state,cat,option_id,key))
         with cols[3]:
-            up,down=st.columns(2)
-            up.button('↑',key=key+'_up',disabled=i==0,on_click=_reorder_position,args=(state,cat,option_id,i-1),help='한 칸 위로')
-            down.button('↓',key=key+'_down',disabled=i==len(ids)-1,on_click=_reorder_position,args=(state,cat,option_id,i+1),help='한 칸 아래로')
+            with st.container(key='market_reorder_buttons_'+token):
+                up,down=st.columns(2,gap='small')
+                up.button('↑',key=key+'_up',disabled=i==0,on_click=_reorder_position,args=(state,cat,option_id,i-1),help='한 칸 위로')
+                down.button('↓',key=key+'_down',disabled=i==len(ids)-1,on_click=_reorder_position,args=(state,cat,option_id,i+1),help='한 칸 아래로')
     entries=[]; count=0
     for c in available:
         original=[str(r['id']) for r in originals[c]]; desired=state['orders'][c]
@@ -647,18 +659,31 @@ def _render_catalog_reorder(cfg,matcher,data,state,available):
     _catalog_batch_download(cfg,matcher,data,'reorder',entries)
 
 
+def _toggle_catalog_move():
+    st.session_state['market_catalog_move_open']=not st.session_state.get('market_catalog_move_open',False)
+
+
 def _render_catalog_move(cfg,matcher):
-    with st.expander('카테고리 변경',expanded=False):
+    # A controlled disclosure works on older Streamlit versions too. A native
+    # expander does not expose its open state reliably across script reruns.
+    opened=st.session_state.get('market_catalog_move_open',False)
+    with st.container(border=True):
+        st.button(('▾' if opened else '▸')+' 카테고리 변경',key='market_catalog_move_toggle',on_click=_toggle_catalog_move,use_container_width=True)
+        if not opened: return
         available=[c for c in market.CATEGORIES if c in cfg['categories']]
         if not available or not cfg['options']:
             st.caption('카테고리와 저장된 상품목록이 필요합니다.'); return
         state=_catalog_edit_state(cfg)
         operations=['카테고리 이동','상품 순서 변경']
+        operation_key='market_catalog_move_operation'
+        current=state.get('move_operation',operations[0])
+        if operation_key not in st.session_state: st.session_state[operation_key]=current
         if hasattr(st,'segmented_control'):
-            operation=st.segmented_control('작업 선택',operations,default=operations[0],label_visibility='collapsed',key='market_catalog_move_operation')
+            operation=st.segmented_control('작업 선택',operations,label_visibility='collapsed',key=operation_key,on_change=_store_widget,args=(operation_key,state,'move_operation'))
         else:
-            operation=st.radio('작업 선택',operations,horizontal=True,label_visibility='collapsed',key='market_catalog_move_operation')
+            operation=st.radio('작업 선택',operations,horizontal=True,label_visibility='collapsed',key=operation_key,on_change=_store_widget,args=(operation_key,state,'move_operation'))
         if operation is None: return
+        state['move_operation']=operation
         data=_catalog_source_note(_catalog_edit_source(cfg))
         if operation=='상품 순서 변경':
             _render_catalog_reorder(cfg,matcher,data,state,available); return
@@ -982,13 +1007,23 @@ def _show_reference_options(results, normal):
         st.caption('고정 판매가는 가격 계산에 기준 상품이 필요하지 않으므로, 참고용 일반상품만 표시하며 재고 자동 0/100 설정에는 사용하지 않습니다. 기준 상품 미선정은 —로 표시합니다. 중량은 실제 판매 규격(통·개·봉 등 포함)입니다.')
 
 
+def _discard_sales_draft():
+    st.session_state.pop('market_sales_draft',None)
+    st.session_state.pop('market_sales_edit_error',None)
+    st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
+
+
+def _sales_has_draft():
+    return st.session_state.get('market_sales_draft') is not None
+
+
 def _reset_sales_overrides(*, keep_prices=False):
+    _discard_sales_draft()
     for key in ('market_sales_overrides','market_sales_edit_error'):
         st.session_state.pop(key,None)
     if not keep_prices:
         for key in ('market_sales_override_source','market_sales_price_overrides'):
             st.session_state.pop(key,None)
-    st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
 
 
 def _manual_upload_changed():
@@ -1159,11 +1194,23 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     if st.session_state.get('market_sales_override_source')!=source:
         _reset_sales_overrides()
         st.session_state['market_sales_override_source']=source
-    overrides=market_sales.validate_stock_overrides(st.session_state.get('market_sales_overrides',{}),by_key)
-    price_overrides=market_sales.validate_price_overrides(st.session_state.get('market_sales_price_overrides',{}),by_key)
-    prices=market_sales.effective_prices(prices,by_key,price_overrides)
+    saved_stocks=market_sales.validate_stock_overrides(st.session_state.get('market_sales_overrides',{}),by_key)
+    saved_prices=market_sales.validate_price_overrides(st.session_state.get('market_sales_price_overrides',{}),by_key)
+    draft=st.session_state.get('market_sales_draft')
+    # Draft values are independent of the widget and never enter an export.
+    # If settings change, revalidate on save rather than silently committing.
+    overrides,price_overrides=(dict(draft[0]),dict(draft[1])) if draft is not None else (dict(saved_stocks),dict(saved_prices))
+    base_prices=prices
+    try:
+        overrides=market_sales.validate_stock_overrides(overrides,by_key)
+        prices=market_sales.effective_prices(base_prices,by_key,price_overrides)
+    except ValueError as exc:
+        st.warning('변경된 설정으로 미저장 수정값을 적용할 수 없습니다: '+str(exc))
+        if st.button('수정 취소',key='market_sales_invalid_draft_cancel'):
+            _discard_sales_draft(); st.rerun()
+        return results,base_prices,{},token,saved_stocks,saved_prices,True
     colors=market_sales.applied_price_colors(results,prices,price_overrides)
-    if price_overrides and st.button('직접 수정 가격 초기화',key='market_sales_clear_prices'):
+    if saved_prices and st.button('직접 수정 가격 초기화',key='market_sales_clear_prices',disabled=_sales_has_draft()):
         st.session_state.pop('market_sales_price_overrides',None)
         st.session_state.pop('market_sales_edit_error',None)
         st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
@@ -1171,8 +1218,8 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     stocks={market_sales.option_identity(r):market_sales.effective_stock(r,by_key[market_sales.option_identity(r)],automatic,overrides,force_zero=force_zero) for r in rows}
     if force_zero:
         st.warning('모든 재고 0 적용 중: 변경 재고 전체를 0으로 설정합니다. 추가금액은 계속 수정할 수 있습니다. 가격 재계산을 누르면 자동 재고 설정 및 재고 직접 수정이 다시 가능합니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
-    st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 31 이상이면 100, 30 이하이면 0으로 설정합니다. 고정 판매가는 현재 장보기 재고를 유지합니다.')
-    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 직접 수정값은 가격 재계산 후에도 유지됩니다. 추가금액 숫자: 인상 하늘색 · 인하 연분홍색. 등록 품목 현재 재고 3개 이하: 주황색. 초록색 옵션명에 마우스를 올리면 일반상품 재고(불러온 엑셀 기준)를 확인할 수 있습니다.')
+    st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 21 이상이면 100, 20 이하이면 0으로 설정합니다. 고정 판매가는 현재 장보기 재고를 유지합니다.')
+    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 수정사항 저장을 눌러야 반영되며, 저장된 직접 수정값은 가격 재계산 후에도 유지됩니다. 추가금액 숫자: 인상 하늘색 · 인하 연분홍색. 등록 품목 현재 재고 3개 이하: 주황색. 초록색 옵션명에 마우스를 올리면 일반상품 재고(불러온 엑셀 기준)를 확인할 수 있습니다.')
     st.caption('판매 제한·기준 재고 부족은 상태란에서 확인하세요. 직접 가격을 수정해도 판매 제한 및 자동 재고 설정은 그대로 유지됩니다.')
     if st.session_state.get('market_sales_edit_error'):
         st.error('직접 수정 실패: '+st.session_state['market_sales_edit_error']+' (이전 금액·수량 유지)')
@@ -1198,22 +1245,48 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
                 if edits: pending.append((keys,edits))
             except (ValueError,TypeError,KeyError) as exc:
                 grid_error=str(exc)
-    # Process all categories before export. On any invalid edit, retain the
-    # previous authoritative values and remount the grid with a fresh baseline.
+    # Stage edits from all three grids atomically. Rerendering a draft must
+    # not mutate the saved overrides used for Excel export.
     if pending or grid_error:
         try:
             if grid_error: raise ValueError(grid_error)
             new_stocks=dict(overrides); new_prices=dict(price_overrides)
             for keys,edits in pending:
                 new_stocks,new_prices=market_sales.apply_sales_editor_changes(new_stocks,new_prices,edits,keys,automatic,by_key,force_zero=force_zero)
-            st.session_state['market_sales_overrides']=new_stocks
-            st.session_state['market_sales_price_overrides']=new_prices
+            overrides,price_overrides=new_stocks,new_prices
+            if (new_stocks,new_prices)!=(saved_stocks,saved_prices):
+                st.session_state['market_sales_draft']=(new_stocks,new_prices)
+            else:
+                st.session_state.pop('market_sales_draft',None)
             st.session_state.pop('market_sales_edit_error',None)
         except (ValueError,TypeError,KeyError) as exc:
             st.session_state['market_sales_edit_error']=str(exc)
+            grid_error=str(exc)
         st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
+    dirty=_sales_has_draft()
+    if dirty: st.warning('저장하지 않은 수정사항이 있습니다. 저장 또는 취소 후 수정엑셀을 다운로드하세요.')
+    else: st.caption('저장하지 않은 수정사항이 없습니다.')
+    c1,c2=st.columns(2,gap='small')
+    cancel=c1.button('수정 취소',key='market_sales_cancel_draft',disabled=not (dirty or grid_error),use_container_width=True)
+    save=c2.button('수정사항 저장',key='market_sales_save_draft',disabled=not dirty or bool(grid_error),type='primary',use_container_width=True)
+    if cancel:
+        _discard_sales_draft(); st.rerun()
+    if save and dirty and not grid_error:
+        # Validate the complete draft before either saved map is changed.
+        checked_stocks=market_sales.validate_stock_overrides(overrides,by_key)
+        checked_prices=market_sales.validate_price_overrides(price_overrides,by_key)
+        st.session_state['market_sales_overrides']=checked_stocks
+        st.session_state['market_sales_price_overrides']=checked_prices
+        _discard_sales_draft()
+        st.session_state['market_sales_saved_notice']=True
         st.rerun()
-    return results,prices,stocks,token,overrides,price_overrides
+    if pending or grid_error: st.rerun()
+    if st.session_state.pop('market_sales_saved_notice',False):
+        st.success('수정사항 저장 완료. 수정엑셀 다운로드 후 판매자센터에 업로드하세요.')
+    # Explicitly return saved state only. The caller blocks export while dirty.
+    saved_effective_prices=market_sales.effective_prices(base_prices,by_key,saved_prices)
+    saved_effective_stocks={market_sales.option_identity(r):market_sales.effective_stock(r,by_key[market_sales.option_identity(r)],automatic,saved_stocks,force_zero=force_zero) for r in rows}
+    return results,saved_effective_prices,saved_effective_stocks,token,saved_stocks,saved_prices,dirty
 
 
 def render_manual_stock(cfg,a):
@@ -1227,6 +1300,8 @@ def render_manual_stock(cfg,a):
     if not data: return
     source=hashlib.sha256(data).hexdigest()[:20]
     st.caption('현재 엑셀을 유지합니다. 다른 설정 화면에서 저장하고 돌아와도 재업로드할 필요가 없습니다.')
+    # Avoid discarding pending edits via bulk actions. New uploads still reset them.
+    has_draft=_sales_has_draft() and st.session_state.get('market_sales_override_source')==source
     # Content-width buttons stay adjacent, independent of the page width.
     try:
         actions=st.container(horizontal=True,gap='small')
@@ -1236,13 +1311,13 @@ def render_manual_stock(cfg,a):
             st.markdown('<style>.st-key-market_sales_actions [data-testid="stHorizontalBlock"] > div {flex:0 0 auto !important;width:auto !important;min-width:0 !important;}</style>',unsafe_allow_html=True)
             c_zero,c_recalc=st.columns(2,gap='small')
             with c_zero:
-                zero=st.button('모든 재고 0',key='market_manual_all_zero')
+                zero=st.button('모든 재고 0',key='market_manual_all_zero',disabled=has_draft)
             with c_recalc:
-                recalc=st.button('가격 재계산',key='market_price_calculate')
+                recalc=st.button('가격 재계산',key='market_price_calculate',disabled=has_draft)
     else:
         with actions:
-            zero=st.button('모든 재고 0',key='market_manual_all_zero')
-            recalc=st.button('가격 재계산',key='market_price_calculate')
+            zero=st.button('모든 재고 0',key='market_manual_all_zero',disabled=has_draft)
+            recalc=st.button('가격 재계산',key='market_price_calculate',disabled=has_draft)
     if recalc:
         st.session_state.pop('market_manual_force_zero_source',None)
     if zero:
@@ -1256,7 +1331,10 @@ def render_manual_stock(cfg,a):
         st.caption('상품 추가·카테고리 변경용 수정양식 저장 실패: '+str(e))
     matcher=a['build_mapping_matcher'](a['load_mapping_rules']())
     if not _sync_sales_catalog(cfg,rows,matcher,source): return
-    results,prices,stocks,token,overrides,price_overrides=_render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,recalc=recalc,force_zero=force_zero)
+    results,prices,stocks,token,overrides,price_overrides,dirty=_render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,recalc=recalc,force_zero=force_zero)
+    if dirty:
+        st.download_button('⬇️ 가격·재고 통합 수정양식 다운로드',b'','천원의장보기_가격재고수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_combined_dl_pending',disabled=True,use_container_width=True)
+        return
     by_key={market_sales.option_identity(r):r for r in results}
     changes=[]
     for r in rows:

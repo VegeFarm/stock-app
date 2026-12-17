@@ -333,8 +333,8 @@ def automatic_stock_plan(rows,results,normal,bulk_products,matcher,*,managed=Non
                 except ValueError:
                     available=None
                 if available is not None:
-                    stock=100 if available>30 else 0
-                    if available<=30: shortages.add(key)
+                    stock=100 if available>=21 else 0
+                    if available<=20: shortages.add(key)
         out[key]=stock
     return out,shortages
 
