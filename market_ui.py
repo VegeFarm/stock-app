@@ -659,17 +659,12 @@ def _render_catalog_reorder(cfg,matcher,data,state,available):
     _catalog_batch_download(cfg,matcher,data,'reorder',entries)
 
 
-def _toggle_catalog_move():
-    st.session_state['market_catalog_move_open']=not st.session_state.get('market_catalog_move_open',False)
-
-
 def _render_catalog_move(cfg,matcher):
-    # A controlled disclosure works on older Streamlit versions too. A native
-    # expander does not expose its open state reliably across script reruns.
-    opened=st.session_state.get('market_catalog_move_open',False)
-    with st.container(border=True):
-        st.button(('▾' if opened else '▸')+' 카테고리 변경',key='market_catalog_move_toggle',on_click=_toggle_catalog_move,use_container_width=True)
-        if not opened: return
+    # Native stateful expander (Streamlit >= 1.55): same appearance as
+    # the adjacent catalog expanders and preserves its state on reruns.
+    expander=st.expander('카테고리 변경',expanded=False,key='market_catalog_move_open',on_change='rerun')
+    with expander:
+        if not expander.open: return
         available=[c for c in market.CATEGORIES if c in cfg['categories']]
         if not available or not cfg['options']:
             st.caption('카테고리와 저장된 상품목록이 필요합니다.'); return
@@ -1008,13 +1003,16 @@ def _show_reference_options(results, normal):
 
 
 def _discard_sales_draft():
-    st.session_state.pop('market_sales_draft',None)
+    st.session_state.pop('market_sales_draft',None)  # legacy draft
+    st.session_state.pop('market_sales_editing',None)
     st.session_state.pop('market_sales_edit_error',None)
     st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
 
 
 def _sales_has_draft():
-    return st.session_state.get('market_sales_draft') is not None
+    # Form values are browser-local until submit. Treat the entire edit
+    # session as pending to prevent exporting or replacing unsaved values.
+    return bool(st.session_state.get('market_sales_editing',False))
 
 
 def _reset_sales_overrides(*, keep_prices=False):
@@ -1137,7 +1135,7 @@ def _sales_grid_edits(original,returned):
     return edits
 
 
-def _show_sales_grid(frame,widget_key,*,force_zero=False):
+def _show_sales_grid(frame,widget_key,*,force_zero=False,editing=True):
     from st_aggrid import AgGrid, JsCode, GridUpdateMode, DataReturnMode
     # JsCode is fixed application code; workbook text enters via textContent only.
     tooltip=JsCode("""class StockTooltip {
@@ -1164,17 +1162,17 @@ def _show_sales_grid(frame,widget_key,*,force_zero=False):
     current_style=JsCode("""function(p){const low=p.data._managed&&p.value!=null&&Number(p.value)<=3;return {textAlign:'right',color:low?'#EA580C':'inherit',fontWeight:low?'700':'400'};}""")
     changed_style=JsCode("""function(p){return {textAlign:'right',color:p.data._stock_warning?'#DC2626':'inherit',fontWeight:p.data._stock_warning?'700':'400'};}""")
     number={'cellDataType':False,'valueFormatter':fmt,'type':'numericColumn'}
-    editable={**number,'editable':True,'cellEditor':'agTextCellEditor','valueParser':parser}
+    editable={**number,'editable':editing,'cellEditor':'agTextCellEditor','valueParser':parser}
     columns=[
         {'field':'옵션명','flex':2,'minWidth':115,'cellStyle':name_style,'tooltipValueGetter':JsCode("function(p){return p.data._managed?p.data._tooltip:null;}"),'tooltipComponent':tooltip},
         {'field':'추가금액','width':76,'minWidth':70,**editable,'cellStyle':price_style},
         {'field':'현재 재고','width':72,'minWidth':65,**number,'cellStyle':current_style},
-        {'field':'변경 재고','width':72,'minWidth':65,**editable,'editable':not force_zero,'cellStyle':changed_style},
+        {'field':'변경 재고','width':72,'minWidth':65,**editable,'editable':editing and not force_zero,'cellStyle':changed_style},
         {'field':'상태','flex':1,'minWidth':100},
     ]
     columns.extend({'field':c,'hide':True,'lockVisible':True,'suppressColumnsToolPanel':True} for c in frame.columns if c.startswith('_'))
     options={'columnDefs':columns,'defaultColDef':{'editable':False,'resizable':True,'sortable':True,'suppressMovable':True,'suppressHeaderMenuButton':True},'getRowId':JsCode('function(p){return p.data._row_id;}'),'rowHeight':35,'headerHeight':35,'tooltipShowDelay':0,'tooltipHideDelay':60000,'tooltipMouseTrack':False,'stopEditingWhenCellsLoseFocus':True,'suppressContextMenu':True,'animateRows':False}
-    return AgGrid(frame,gridOptions=options,height=min(850,38+35*len(frame)),theme='streamlit',key=widget_key,update_mode=GridUpdateMode.VALUE_CHANGED,update_on=['cellValueChanged'],data_return_mode=DataReturnMode.AS_INPUT,allow_unsafe_jscode=True,enable_enterprise_modules=False,try_to_convert_back_to_original_types=False)
+    return AgGrid(frame,gridOptions=options,height=min(850,38+35*len(frame)),theme='streamlit',key=widget_key,update_mode=GridUpdateMode.NO_UPDATE,update_on=['cellValueChanged'] if editing else [],data_return_mode=DataReturnMode.AS_INPUT,allow_unsafe_jscode=True,enable_enterprise_modules=False,try_to_convert_back_to_original_types=False)
 
 
 def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=False,force_zero=False):
@@ -1196,19 +1194,16 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
         st.session_state['market_sales_override_source']=source
     saved_stocks=market_sales.validate_stock_overrides(st.session_state.get('market_sales_overrides',{}),by_key)
     saved_prices=market_sales.validate_price_overrides(st.session_state.get('market_sales_price_overrides',{}),by_key)
-    draft=st.session_state.get('market_sales_draft')
-    # Draft values are independent of the widget and never enter an export.
-    # If settings change, revalidate on save rather than silently committing.
-    overrides,price_overrides=(dict(draft[0]),dict(draft[1])) if draft is not None else (dict(saved_stocks),dict(saved_prices))
+    # Only committed values are used to build the grid or export. In edit
+    # mode AgGrid component updates are buffered by Streamlit's form.
     base_prices=prices
-    try:
-        overrides=market_sales.validate_stock_overrides(overrides,by_key)
-        prices=market_sales.effective_prices(base_prices,by_key,price_overrides)
-    except ValueError as exc:
-        st.warning('변경된 설정으로 미저장 수정값을 적용할 수 없습니다: '+str(exc))
-        if st.button('수정 취소',key='market_sales_invalid_draft_cancel'):
-            _discard_sales_draft(); st.rerun()
-        return results,base_prices,{},token,saved_stocks,saved_prices,True
+    overrides,price_overrides=dict(saved_stocks),dict(saved_prices)
+    prices=market_sales.effective_prices(base_prices,by_key,price_overrides)
+    editing=_sales_has_draft()
+    if not editing and st.button('표 수정',key='market_sales_start_edit'):
+        st.session_state['market_sales_editing']=True
+        st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
+        st.rerun()
     colors=market_sales.applied_price_colors(results,prices,price_overrides)
     if saved_prices and st.button('직접 수정 가격 초기화',key='market_sales_clear_prices',disabled=_sales_has_draft()):
         st.session_state.pop('market_sales_price_overrides',None)
@@ -1219,7 +1214,7 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
     if force_zero:
         st.warning('모든 재고 0 적용 중: 변경 재고 전체를 0으로 설정합니다. 추가금액은 계속 수정할 수 있습니다. 가격 재계산을 누르면 자동 재고 설정 및 재고 직접 수정이 다시 가능합니다. 수정양식 다운로드 후 판매자센터에 업로드해야 실제 반영됩니다.')
     st.caption('초록색 굵은 옵션명: 재고일괄변경 등록 품목. 미등록 품목은 기준 일반상품 재고 21 이상이면 100, 20 이하이면 0으로 설정합니다. 고정 판매가는 현재 장보기 재고를 유지합니다.')
-    st.caption('추가금액과 변경 재고를 정수로 직접 수정할 수 있습니다. 수정사항 저장을 눌러야 반영되며, 저장된 직접 수정값은 가격 재계산 후에도 유지됩니다. 추가금액 숫자: 인상 하늘색 · 인하 연분홍색. 등록 품목 현재 재고 3개 이하: 주황색. 초록색 옵션명에 마우스를 올리면 일반상품 재고(불러온 엑셀 기준)를 확인할 수 있습니다.')
+    st.caption('표 수정을 누르면 추가금액과 변경 재고를 정수로 연속 수정할 수 있습니다. 수정사항 저장을 눌러야 반영되며, 저장된 직접 수정값은 가격 재계산 후에도 유지됩니다. 추가금액 숫자: 인상 하늘색 · 인하 연분홍색. 등록 품목 현재 재고 3개 이하: 주황색. 초록색 옵션명에 마우스를 올리면 일반상품 재고(불러온 엑셀 기준)를 확인할 수 있습니다.')
     st.caption('판매 제한·기준 재고 부족은 상태란에서 확인하세요. 직접 가격을 수정해도 판매 제한 및 자동 재고 설정은 그대로 유지됩니다.')
     if st.session_state.get('market_sales_edit_error'):
         st.error('직접 수정 실패: '+st.session_state['market_sales_edit_error']+' (이전 금액·수량 유지)')
@@ -1227,60 +1222,52 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,recalc=Fa
         st.caption('재고일괄변경 목록을 확인할 수 없어 등록 품목 색상 표시도 건너뜁니다.')
     import hashlib
     tooltips=market_sales.normal_stock_tooltips(rows,results,normal,matcher,managed)
-    pending=[]; grid_error=None
-    for c,col in zip(market.CATEGORIES,st.columns(3)):
-        with col:
-            selected=[r for r in rows if r['category']==c]
-            st.markdown(f'**{c}** ({len(selected)}개)')
-            if not selected: st.caption('등록된 옵션 없음'); continue
-            df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages,{} if force_zero else overrides,price_overrides)
-            keys=[market_sales.option_identity(r) for r in selected]
-            rev=st.session_state.get('market_sales_edit_revision',0)
-            frame=_sales_grid_frame(df,selected,managed,tooltips,force_zero=force_zero)
-            signature=hashlib.sha256(json.dumps([source,token,c,keys,frame.to_dict('records'),rev,force_zero],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
-            widget_key='market_sales_stock_grid_'+signature
-            response=_show_sales_grid(frame,widget_key,force_zero=force_zero)
-            try:
-                edits=_sales_grid_edits(frame,response.data)
-                if edits: pending.append((keys,edits))
-            except (ValueError,TypeError,KeyError) as exc:
-                grid_error=str(exc)
-    # Stage edits from all three grids atomically. Rerendering a draft must
-    # not mutate the saved overrides used for Excel export.
-    if pending or grid_error:
-        try:
-            if grid_error: raise ValueError(grid_error)
-            new_stocks=dict(overrides); new_prices=dict(price_overrides)
-            for keys,edits in pending:
-                new_stocks,new_prices=market_sales.apply_sales_editor_changes(new_stocks,new_prices,edits,keys,automatic,by_key,force_zero=force_zero)
-            overrides,price_overrides=new_stocks,new_prices
-            if (new_stocks,new_prices)!=(saved_stocks,saved_prices):
-                st.session_state['market_sales_draft']=(new_stocks,new_prices)
-            else:
-                st.session_state.pop('market_sales_draft',None)
-            st.session_state.pop('market_sales_edit_error',None)
-        except (ValueError,TypeError,KeyError) as exc:
-            st.session_state['market_sales_edit_error']=str(exc)
-            grid_error=str(exc)
-        st.session_state['market_sales_edit_revision']=st.session_state.get('market_sales_edit_revision',0)+1
-    dirty=_sales_has_draft()
-    if dirty: st.warning('저장하지 않은 수정사항이 있습니다. 저장 또는 취소 후 수정엑셀을 다운로드하세요.')
-    else: st.caption('저장하지 않은 수정사항이 없습니다.')
-    c1,c2=st.columns(2,gap='small')
-    cancel=c1.button('수정 취소',key='market_sales_cancel_draft',disabled=not (dirty or grid_error),use_container_width=True)
-    save=c2.button('수정사항 저장',key='market_sales_save_draft',disabled=not dirty or bool(grid_error),type='primary',use_container_width=True)
+    from contextlib import nullcontext
+    returned=[]
+    save=cancel=False
+    # Do not use a per-cell callback or st.rerun here. Component events
+    # update the form's browser-side values; only submit sends them to Python.
+    if editing:
+        st.caption('편집 중 · 셀 입력을 Enter로 확정한 뒤 저장하세요. 저장 또는 취소 전에는 엑셀 다운로드 및 가격 재계산을 할 수 없습니다.')
+    with (st.form('market_sales_edit_form',clear_on_submit=False,enter_to_submit=False,border=False) if editing else nullcontext()):
+        for c,col in zip(market.CATEGORIES,st.columns(3)):
+            with col:
+                selected=[r for r in rows if r['category']==c]
+                st.markdown(f'**{c}** ({len(selected)}개)')
+                if not selected: st.caption('등록된 옵션 없음'); continue
+                df=_sales_frame(selected,matcher,prices,by_key,stocks,shortages,{} if force_zero else overrides,price_overrides)
+                keys=[market_sales.option_identity(r) for r in selected]
+                rev=st.session_state.get('market_sales_edit_revision',0)
+                frame=_sales_grid_frame(df,selected,managed,tooltips,force_zero=force_zero)
+                signature=hashlib.sha256(json.dumps([source,token,c,keys,frame.to_dict('records'),rev,force_zero,editing],ensure_ascii=False,default=str).encode()).hexdigest()[:24]
+                widget_key='market_sales_stock_grid_'+signature
+                response=_show_sales_grid(frame,widget_key,force_zero=force_zero,editing=editing)
+                if editing: returned.append((keys,frame,response))
+        if editing:
+            c1,c2=st.columns(2,gap='small')
+            cancel=c1.form_submit_button('수정 취소',key='market_sales_cancel_draft',use_container_width=True)
+            save=c2.form_submit_button('수정사항 저장',key='market_sales_save_draft',type='primary',use_container_width=True)
     if cancel:
         _discard_sales_draft(); st.rerun()
-    if save and dirty and not grid_error:
-        # Validate the complete draft before either saved map is changed.
-        checked_stocks=market_sales.validate_stock_overrides(overrides,by_key)
-        checked_prices=market_sales.validate_price_overrides(price_overrides,by_key)
-        st.session_state['market_sales_overrides']=checked_stocks
-        st.session_state['market_sales_price_overrides']=checked_prices
-        _discard_sales_draft()
-        st.session_state['market_sales_saved_notice']=True
-        st.rerun()
-    if pending or grid_error: st.rerun()
+    if save:
+        # Check all categories before committing either map. A validation
+        # error leaves the original saved data and edit mode intact.
+        try:
+            new_stocks,new_prices=dict(saved_stocks),dict(saved_prices)
+            for keys,frame,response in returned:
+                edits=_sales_grid_edits(frame,response.data)
+                new_stocks,new_prices=market_sales.apply_sales_editor_changes(new_stocks,new_prices,edits,keys,automatic,by_key,force_zero=force_zero)
+            checked_stocks=market_sales.validate_stock_overrides(new_stocks,by_key)
+            checked_prices=market_sales.validate_price_overrides(new_prices,by_key)
+        except (ValueError,TypeError,KeyError) as exc:
+            st.error('수정사항 저장 실패: '+str(exc)+' (저장된 금액·수량은 변경되지 않았습니다.)')
+        else:
+            st.session_state['market_sales_overrides']=checked_stocks
+            st.session_state['market_sales_price_overrides']=checked_prices
+            _discard_sales_draft()
+            st.session_state['market_sales_saved_notice']=True
+            st.rerun()
+    dirty=editing
     if st.session_state.pop('market_sales_saved_notice',False):
         st.success('수정사항 저장 완료. 수정엑셀 다운로드 후 판매자센터에 업로드하세요.')
     # Explicitly return saved state only. The caller blocks export while dirty.
