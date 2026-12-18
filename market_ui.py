@@ -1011,6 +1011,7 @@ def _discard_sales_draft():
 
 def _reset_sales_overrides(*, keep_prices=False):
     _discard_sales_draft()
+    st.session_state.pop("market_sales_export_state",None)
     for key in ('market_sales_overrides','market_sales_edit_error'):
         st.session_state.pop(key,None)
     if not keep_prices:
@@ -1188,7 +1189,10 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,force_zer
         st.session_state['market_sales_override_source']=source
     saved_stocks=market_sales.validate_stock_overrides(st.session_state.get('market_sales_overrides',{}),by_key)
     saved_prices=market_sales.validate_price_overrides(st.session_state.get('market_sales_price_overrides',{}),by_key)
-    # All three grids are always editable, but only a form submission reaches Python.
+    # Bind download permission to the workbook, calculation and validated values.
+    def export_state(stock_edits,price_edits):
+        return (source,token,force_zero,dict(automatic),dict(stock_edits),dict(price_edits))
+    saved_state=export_state(saved_stocks,saved_prices)
     base_prices=prices
     overrides,price_overrides=dict(saved_stocks),dict(saved_prices)
     prices=market_sales.effective_prices(base_prices,by_key,price_overrides)
@@ -1207,15 +1211,13 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,force_zer
     tooltips=market_sales.normal_stock_tooltips(rows,results,normal,matcher,managed)
     returned=[]
     clear=False
-    # Secondary style follows the other page buttons, not the strong theme primary.
-    # All actions which could overwrite or export data submit the same form so
-    # unsaved changes can be checked without a per-cell Python rerun.
-    with st.form('market_sales_edit_form',clear_on_submit=False,enter_to_submit=False,border=False):
+    # Receive cellValueChanged immediately so edits can disable download.
+    with st.container(key='market_sales_edit_form'):
         with st.container(horizontal=True,gap='small'):
-            zero=st.form_submit_button('모든 재고 0',key='market_manual_all_zero')
-            recalc=st.form_submit_button('가격 재계산',key='market_price_calculate')
+            zero=st.button('모든 재고 0',key='market_manual_all_zero')
+            recalc=st.button('가격 재계산',key='market_price_calculate')
             if saved_prices:
-                clear=st.form_submit_button('직접 수정 가격 초기화',key='market_sales_clear_prices')
+                clear=st.button('직접 수정 가격 초기화',key='market_sales_clear_prices')
         for c,col in zip(market.CATEGORIES,st.columns(3)):
             with col:
                 selected=[r for r in rows if r['category']==c]
@@ -1231,53 +1233,54 @@ def _render_sales_calculation(cfg,a,rows,source,matcher,price_inputs,*,force_zer
                 returned.append((keys,frame,response))
         st.caption('셀 입력을 Enter 또는 Tab으로 확정한 뒤 수정사항 저장을 눌러주세요. 저장 전 다른 메뉴로 이동하거나 엑셀을 다시 불러오면 수정 내용이 사라질 수 있습니다.')
         c1,c2=st.columns(2,gap='small')
-        cancel=c1.form_submit_button('수정 취소',key='market_sales_cancel_draft',use_container_width=True)
-        save=c2.form_submit_button('수정사항 저장',key='market_sales_save_draft',type='secondary',use_container_width=True)
-        export=st.form_submit_button('⬇️ 가격·재고 통합 수정양식 다운로드',key='market_sales_export_check',use_container_width=True)
+        cancel=c1.button('수정 취소',key='market_sales_cancel_draft',use_container_width=True)
+        save=c2.button('수정사항 저장',key='market_sales_save_draft',type='secondary',use_container_width=True)
     if cancel:
         _discard_sales_draft(); st.rerun()
-    export_ready=False
-    if save or export or recalc or zero or clear:
-        # Validate every category before committing or exporting. Even the
-        # download/recalculate buttons receive the pending browser-side values.
-        try:
+    try:
+        edits_by_grid=[(keys,_sales_grid_edits(frame,response.data)) for keys,frame,response in returned]
+        has_edits=any(edits for _,edits in edits_by_grid)
+        if save:
             new_stocks,new_prices=dict(saved_stocks),dict(saved_prices)
-            has_edits=False
-            for keys,frame,response in returned:
-                edits=_sales_grid_edits(frame,response.data)
-                has_edits=has_edits or bool(edits)
+            for keys,edits in edits_by_grid:
                 new_stocks,new_prices=market_sales.apply_sales_editor_changes(new_stocks,new_prices,edits,keys,automatic,by_key,force_zero=force_zero)
             checked_stocks=market_sales.validate_stock_overrides(new_stocks,by_key)
             checked_prices=market_sales.validate_price_overrides(new_prices,by_key)
-        except (ValueError,TypeError,KeyError) as exc:
-            st.error('수정 데이터 확인 실패: '+str(exc)+' (저장된 금액·수량은 변경되지 않았습니다.)')
-        else:
-            if save:
-                st.session_state['market_sales_overrides']=checked_stocks
-                st.session_state['market_sales_price_overrides']=checked_prices
-                _discard_sales_draft()
-                st.session_state['market_sales_saved_notice']=True
-                st.rerun()
-            elif has_edits:
+    except (ValueError,TypeError,KeyError) as exc:
+        has_edits=True
+        st.error('수정 데이터 확인 실패: '+str(exc)+' (저장된 금액·수량은 변경되지 않았습니다.)')
+    else:
+        if save:
+            st.session_state['market_sales_overrides']=checked_stocks
+            st.session_state['market_sales_price_overrides']=checked_prices
+            st.session_state['market_sales_export_state']=export_state(checked_stocks,checked_prices)
+            _discard_sales_draft()
+            st.session_state['market_sales_saved_notice']=True
+            st.rerun()
+        if zero or recalc or clear:
+            if has_edits:
                 st.warning('저장하지 않은 수정사항이 있습니다. 수정사항 저장 또는 수정 취소 후 다시 실행하세요.')
-            elif zero:
-                _reset_sales_overrides(keep_prices=True)
-                st.session_state['market_manual_force_zero_source']=source
+            else:
+                st.session_state.pop('market_sales_export_state',None)
+                if zero:
+                    _reset_sales_overrides(keep_prices=True)
+                    st.session_state['market_manual_force_zero_source']=source
+                elif recalc:
+                    st.session_state.pop('market_manual_force_zero_source',None)
+                    st.session_state.pop('market_price_result',None)
+                    _discard_sales_draft()
+                else:
+                    st.session_state.pop('market_sales_price_overrides',None)
+                    _discard_sales_draft()
                 st.rerun()
-            elif recalc:
-                st.session_state.pop('market_manual_force_zero_source',None)
-                st.session_state.pop('market_price_result',None)
-                _discard_sales_draft()
-                st.rerun()
-            elif clear:
-                st.session_state.pop('market_sales_price_overrides',None)
-                _discard_sales_draft()
-                st.rerun()
-            elif export:
-                export_ready=True
+    can_export=not has_edits and st.session_state.get('market_sales_export_state')==saved_state
+    if not can_export:
+        st.caption('수정양식을 다운로드하려면 먼저 수정사항 저장을 눌러주세요.')
+    export=st.button('⬇️ 가격·재고 통합 수정양식 다운로드',key='market_sales_export_check',use_container_width=True,disabled=not can_export)
+    export_ready=can_export and export
     if st.session_state.pop('market_sales_saved_notice',False):
         st.success('수정사항 저장 완료. 수정엑셀 다운로드 후 판매자센터에 업로드하세요.')
-    # Explicitly return saved state only. Export requires a clean form submission.
+    # Export only the validated saved values.
     saved_effective_prices=market_sales.effective_prices(base_prices,by_key,saved_prices)
     saved_effective_stocks={market_sales.option_identity(r):market_sales.effective_stock(r,by_key[market_sales.option_identity(r)],automatic,saved_stocks,force_zero=force_zero) for r in rows}
     return results,saved_effective_prices,saved_effective_stocks,token,saved_stocks,saved_prices,export_ready
@@ -1331,12 +1334,13 @@ def render_manual_stock(cfg,a):
     if blocked: st.warning('이전 자동 반영을 시도했던 엑셀입니다. 실제 네이버 반영 결과를 확인하고 최신 수정양식을 다시 업로드하세요.')
     if not payload or blocked: return
     # A dialog prevents editing the grid between validation and downloading.
-    # Closing it returns to the always-editable form.
+    # A full app rerun closes the dialog after the download starts.
     @st.dialog('가격·재고 수정양식 다운로드')
     def download_confirm():
         st.caption(f'저장된 가격·재고 변경사항 {len(changes)}건을 다운로드합니다. 가격·재고 변경사항과 실제 재고를 확인해 주세요.')
         st.caption('수정양식 다운로드 후 네이버 판매자센터에 직접 업로드하세요.')
-        st.download_button('확인 후 수정양식 다운로드',payload,'천원의장보기_가격재고수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_combined_dl_'+fingerprint,use_container_width=True,on_click='ignore')
+        if st.download_button('확인 후 수정양식 다운로드',payload,'천원의장보기_가격재고수정.xlsx','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='market_combined_dl_'+fingerprint,use_container_width=True,on_click='rerun'):
+            st.rerun()
     download_confirm()
 
 
