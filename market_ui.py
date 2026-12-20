@@ -691,20 +691,22 @@ def _render_catalog_move_controls(cfg,matcher,data,state,available):
     current=state['filters'].get('move',available[0]); current=current if current in available else available[0]
     ck=_catalog_widget(state,'filter','move',current)
     cat=st.selectbox('현재 카테고리 선택',available,key=ck,on_change=_store_widget,args=(ck,state['filters'],'move'))
-    options=sorted(cfg['options'],key=lambda r:(market.option_text(r['label']),r['category'],r['id']))
+    source_rows=catalog_edit.validate_edit_upload(data,cfg) if data else cfg['options']
+    options=catalog_edit.ordered_options(r for r in source_rows if r['category']==cat)
+    st.caption('저장된 상품 순서로 표시합니다. 순서 변경 엑셀을 네이버에 적용한 뒤 최신 수정양식을 다시 불러오세요.')
     hdr=st.columns(2); hdr[0].caption('옵션명'); hdr[1].caption('변경할 카테고리')
-    for r in options:
-        if r['category']!=cat: continue
+    for position,r in enumerate(options,1):
         token=_choice_token(market.option_key(r)); target=state['moves'].get(token,cat)
         key=_catalog_widget(state,'moves',token,target)
         left,right=st.columns(2)
-        if target!=cat: left.markdown(':green[**'+market.option_text(r['label'])+'**]')
-        else: left.write(market.option_text(r['label']))
+        name=f"{position}. {market.option_text(r['label'])}"
+        if target!=cat: left.markdown(':green[**'+name+'**]')
+        else: left.write(name)
         with right:
             st.selectbox('변경할 카테고리',available,key=key,label_visibility='collapsed',on_change=_store_widget,args=(key,state['moves'],token))
     # Preserve the user's selection order across categories; selecting the
     # original category cancels that move. Final destinations are resolved together.
-    by_token={_choice_token(market.option_key(r)):r for r in options}
+    by_token={_choice_token(market.option_key(r)):r for r in source_rows}
     chosen=[(by_token[token],target,token) for token,target in state['moves'].items()
             if token in by_token and target in available and target!=by_token[token]['category']]
     entries=[(market.option_key(r),target) for r,target,_ in chosen]

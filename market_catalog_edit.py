@@ -261,6 +261,8 @@ def batch_plan(rows,cfg,operation,entries,matcher=None,bases=None):
     old={p:ms.snapshot(rs) for p,rs in by_parent.items()}
     # Full working rows include parent/category for matching. New IDs remain None.
     work={p:[dict(r) for r in rs] for p,rs in by_parent.items()}
+    if operation=='move':
+        work={p:ordered_options(rs) for p,rs in work.items()}
     affected=set(); selected=[]
     def parent(cat):
         if cat not in cats: raise ValueError('카테고리 상품번호를 먼저 저장하세요.')
