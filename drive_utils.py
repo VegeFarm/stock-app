@@ -187,26 +187,29 @@ def _drive_upload_or_replace_file(service, parent_folder_id: str, filename: str,
     return created["id"], "created"
 
 
-def save_excel_upload_to_drive_once(filename: str, file_bytes: bytes, target_dt: Optional[datetime] = None) -> tuple[bool, str]:
-    """파일명+내용 해시 기준으로 세션 내 1회만 Google Drive에 저장합니다."""
+def save_excel_upload_to_drive_once(filename: str, file_bytes: bytes, target_dt: Optional[datetime] = None,
+                                    *, normal_only_builder=None) -> tuple[bool, str]:
+    """같은 경로에서 직전 저장과 달라진 경우에만 저장한다. 전체→제외→전체도 반영한다."""
     safe_name = _safe_drive_filename(filename)
     target_dt = target_dt or datetime.now(KST_TZ)
     year_folder_name = _drive_year_folder_name(target_dt)
     date_folder_name = _drive_date_folder_name(target_dt)
-    hasher = hashlib.sha256()
-    hasher.update(f"{year_folder_name}/{date_folder_name}/{safe_name}".encode("utf-8"))
-    hasher.update(b"\0")
-    hasher.update(file_bytes or b"")
-    digest = hasher.hexdigest()
-    state_key = f"drive_upload_excel_results_{digest}"
-
-    if st.session_state.get(state_key):
+    path = f"{year_folder_name}/{date_folder_name}/{safe_name}"
+    state_key = "drive_last_upload_" + hashlib.sha256(path.encode("utf-8")).hexdigest()
+    mode = "normal" if normal_only_builder else "original"
+    # 재암호화 시 매번 바뀌는 바이트 대신 원본과 선택값을 비교한다.
+    digest = (mode, hashlib.sha256(file_bytes or b"").hexdigest())
+    if st.session_state.get(state_key) == digest:
         return True, st.session_state.get(f"{state_key}_msg", "이미 Google Drive에 저장된 업로드 파일입니다.")
 
     if not file_bytes:
         return False, "업로드 파일 내용이 비어 있어 Google Drive에 저장하지 않았습니다."
 
     try:
+        if normal_only_builder is not None:
+            file_bytes = normal_only_builder()
+            if not file_bytes:
+                raise ValueError("일반상품 엑셀을 만들지 못했습니다.")
         service = _get_google_drive_service()
         root_id = _drive_get_or_create_sales_root_folder(service)
 
@@ -220,7 +223,7 @@ def save_excel_upload_to_drive_once(filename: str, file_bytes: bytes, target_dt:
         _, action = _drive_upload_or_replace_file(service, date_folder_id, safe_name, file_bytes)
         action_text = "덮어쓰기 완료" if action == "updated" else "새 파일 저장 완료"
         msg = f"Google Drive 저장 {action_text}: {GOOGLE_DRIVE_SALES_ROOT_FOLDER_NAME}/{year_folder_name}/{date_folder_name}/{safe_name}"
-        st.session_state[state_key] = True
+        st.session_state[state_key] = digest
         st.session_state[f"{state_key}_msg"] = msg
         return True, msg
     except Exception as e:

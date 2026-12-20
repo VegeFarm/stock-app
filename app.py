@@ -2967,6 +2967,45 @@ def _invalidate_order_summary():
         st.session_state.pop(key, None)
 
 
+def _normal_orders_workbook(source, meta, removed_indices, option_column):
+    """원본의 실제 행을 삭제해 주문번호 문자열, 서식, 안내행을 유지한다."""
+    with decrypt_excel(source, password=EXCEL_PASSWORD) as plain:
+        book = openpyxl.load_workbook(plain)
+    sheet = book[meta["sheet"]]
+    # pandas는 빈 행을 제거해도 원래 행 인덱스를 유지한다.
+    first = int(meta["header_row"]) + 2
+    rows = [first + int(idx) for idx in removed_indices]
+    option_idx = next(
+        (cell.column for cell in sheet[first - 1] if cell.value == option_column), None
+    )
+    if not option_idx:
+        raise ValueError("옵션정보 열을 확인할 수 없어 저장하지 않았습니다.")
+    actual = [cell.row for (cell,) in sheet.iter_rows(
+        min_row=first, min_col=option_idx, max_col=option_idx
+    ) if market.is_market(cell.value)]
+    if rows != actual:
+        raise ValueError("장보기 주문 위치가 일치하지 않아 저장하지 않았습니다.")
+    # 연속 행은 한 번에, 아래에서 위로 삭제한다.
+    while rows:
+        end = start = rows.pop()
+        while rows and rows[-1] == start - 1:
+            start = rows.pop()
+        sheet.delete_rows(start, end - start + 1)
+    output = io.BytesIO()
+    book.save(output)
+    book.close()
+    if source.startswith(b"PK"):
+        return output.getvalue()
+    output.seek(0)
+    protected = io.BytesIO()
+    msoffcrypto.OfficeFile(output).encrypt(EXCEL_PASSWORD, protected)
+    result = protected.getvalue()
+    with decrypt_excel(result, password=EXCEL_PASSWORD) as check:
+        if check.getvalue() != output.getvalue():
+            raise ValueError("엑셀 암호화 검증에 실패해 저장하지 않았습니다.")
+    return result
+
+
 @measured("render_excel_results_page")
 def render_excel_results_page():
     st.title("📥 엑셀 업로드")
@@ -3010,7 +3049,8 @@ def render_excel_results_page():
             st.success("TC 설정 저장 완료")
             st.rerun()
 
-    save_to_drive_choice = st.radio(
+    drive_col, market_col = st.columns(2)
+    save_to_drive_choice = drive_col.radio(
         "업로드한 엑셀을 Google Drive에 저장할까요?",
         options=["예", "아니오"],
         index=None,
@@ -3018,6 +3058,20 @@ def render_excel_results_page():
         key="orders_excel_save_to_drive_choice",
         help="예를 직접 선택한 경우에만 판매내역/올해/오늘날짜 폴더에 저장합니다. 연도 폴더가 없으면 자동 생성합니다. 아무것도 선택하지 않으면 저장하지 않습니다.",
     )
+
+    # 다른 메뉴에서 돌아와 마지막 파일을 다시 읽을 때에도 선택을 유지한다.
+    if "orders_market_choice" not in st.session_state:
+        st.session_state["orders_market_choice"] = st.session_state.get("orders_market_saved", "아니오")
+    market_choice = market_col.radio(
+        "천원의 장보기 상품을 제외할까요?",
+        options=["예", "아니오"],
+        index=None,
+        horizontal=True,
+        key="orders_market_choice",
+        help="예를 선택하면 혼합 주문에서도 장보기 상품만 제외합니다. Drive 저장 시 같은 파일명으로 제외 결과를 저장합니다.",
+    )
+    st.session_state["orders_market_saved"] = market_choice
+    exclude_market = market_choice == "예"
 
     uploaded = st.file_uploader("비밀번호(0000) 엑셀 업로드 (.xlsx)", type=["xlsx"], key="orders_excel_uploader")
     if uploaded is None:
@@ -3036,20 +3090,6 @@ def render_excel_results_page():
         st.session_state["orders_source_bytes"] = uploaded_original_bytes
         st.session_state["orders_source_name"] = uploaded.name
 
-
-    # ✅ 사용자가 라디오 버튼에서 '예'를 직접 선택한 경우에만 Google Drive에 저장/덮어쓰기
-    if save_to_drive_choice == "예" and uploaded is not None:
-        from drive_utils import save_excel_upload_to_drive_once
-        drive_ok, drive_msg = save_excel_upload_to_drive_once(getattr(uploaded, "name", "업로드엑셀.xlsx"), uploaded_original_bytes, target_dt=datetime.now(KST_TZ))
-        if drive_ok:
-            st.caption(f"✅ {drive_msg}")
-        else:
-            # Drive 저장 실패가 기존 엑셀 처리 기능을 막지 않도록 경고만 표시하고 계속 진행합니다.
-            st.warning(drive_msg)
-    elif save_to_drive_choice == "아니오":
-        st.caption("Google Drive 저장 안 함으로 선택했습니다.")
-    else:
-        st.caption("Google Drive 저장 여부를 선택하지 않아 Drive에는 저장하지 않습니다.")
 
     upload_day = datetime.now(KST_TZ).date()
     req_day = upload_day + timedelta(days=1)
@@ -3094,6 +3134,37 @@ def render_excel_results_page():
         st.error(f"필수 컬럼을 찾지 못했습니다: {', '.join(missing)}")
         st.write("현재 컬럼:", list(raw_df.columns))
         st.stop()
+
+    _invalidate_order_summary()
+    removed = []
+    if exclude_market:
+        mask = raw_df[col_opt].map(market.is_market).astype(bool)
+        removed = raw_df.index[mask].tolist()
+        raw_df = raw_df.loc[~mask].copy()
+        st.caption(f"천원의 장보기 {len(removed):,}행 제외 · 일반상품 {len(raw_df):,}행")
+        if raw_df.empty:
+            st.info("제외 후 남은 주문이 없어 출력 및 Google Drive 저장을 건너뜁니다. 기존 Drive 파일은 유지됩니다.")
+            return
+
+    if save_to_drive_choice == "예":
+        from drive_utils import save_excel_upload_to_drive_once
+        transform = None
+        if removed:
+            def transform():
+                return _normal_orders_workbook(uploaded_original_bytes, read_meta, removed, col_opt)
+        drive_ok, drive_msg = save_excel_upload_to_drive_once(
+            st.session_state["orders_source_name"], uploaded_original_bytes,
+            target_dt=datetime.now(KST_TZ), normal_only_builder=transform,
+        )
+        if drive_ok:
+            scope = "일반상품" if exclude_market else "전체 주문"
+            st.caption(f"✅ {drive_msg} · {scope} {len(raw_df):,}행")
+        else:
+            st.warning(drive_msg)
+    elif save_to_drive_choice == "아니오":
+        st.caption("Google Drive 저장 안 함으로 선택했습니다.")
+    else:
+        st.caption("Google Drive 저장 여부를 선택하지 않아 Drive에는 저장하지 않습니다.")
 
     mapping_rules = load_mapping_rules()
     expr = load_expression_rules()
