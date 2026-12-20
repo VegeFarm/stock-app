@@ -3053,10 +3053,10 @@ def render_excel_results_page():
     save_to_drive_choice = drive_col.radio(
         "업로드한 엑셀을 Google Drive에 저장할까요?",
         options=["예", "아니오"],
-        index=None,
+        index=1,
         horizontal=True,
         key="orders_excel_save_to_drive_choice",
-        help="예를 직접 선택한 경우에만 판매내역/올해/오늘날짜 폴더에 저장합니다. 연도 폴더가 없으면 자동 생성합니다. 아무것도 선택하지 않으면 저장하지 않습니다.",
+        help="예를 직접 선택한 경우에만 판매내역/올해/오늘날짜 폴더에 저장합니다. 연도 폴더가 없으면 자동 생성합니다. 기본값은 아니오입니다.",
     )
 
     # 다른 메뉴에서 돌아와 마지막 파일을 다시 읽을 때에도 선택을 유지한다.
