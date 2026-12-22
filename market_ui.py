@@ -97,6 +97,8 @@ def render_market_navigation():
 
 def render_market_page(app):
     page = render_market_navigation()
+    if page != '자동배분 규칙':
+        st.session_state.pop('_allocation_draft', None)
     st.title('🛒 천원의 장보기')
     if page != '주문 출력':
         st.subheader(page)

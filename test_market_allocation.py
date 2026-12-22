@@ -1,5 +1,6 @@
 """Offline regression tests; no Naver/Telegram network calls."""
 import ast
+import pandas as pd
 import io
 import os
 import sys
@@ -89,7 +90,6 @@ class AllocationTests(unittest.TestCase):
             updated,df,missing,changed,notes=h['update_workbook_bytes'](f.getvalue(),self.cfg,{'엔다이브':1})
             self.assertEqual(load_workbook(io.BytesIO(updated)).active.cell(5,7).value,'0\n7')
             self.assertEqual(load_workbook(io.BytesIO(changed)).active.max_row,4)
-        import pandas as pd
         self.product['allocation']['rate']=20
         normal=pd.DataFrame([{'originProductNo':i,'channelProductNo':i,'name':f'채소팜 엔다이브 {s}','stockQuantity':10} for i,s in enumerate(['1kg','500g','100g'],1)])
         _,changes,missing=h['apply_actions_to_products_df'](normal,self.cfg,{'엔다이브':1},include_zero=True)

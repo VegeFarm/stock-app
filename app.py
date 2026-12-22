@@ -3059,37 +3059,25 @@ def render_excel_results_page():
         help="예를 직접 선택한 경우에만 판매내역/올해/오늘날짜 폴더에 저장합니다. 연도 폴더가 없으면 자동 생성합니다. 기본값은 아니오입니다.",
     )
 
-    # 다른 메뉴에서 돌아와 마지막 파일을 다시 읽을 때에도 선택을 유지한다.
-    if "orders_market_choice" not in st.session_state:
-        st.session_state["orders_market_choice"] = st.session_state.get("orders_market_saved", "아니오")
     market_choice = market_col.radio(
         "천원의 장보기 상품을 제외할까요?",
         options=["예", "아니오"],
-        index=None,
+        index=1,
         horizontal=True,
         key="orders_market_choice",
         help="예를 선택하면 혼합 주문에서도 장보기 상품만 제외합니다. Drive 저장 시 같은 파일명으로 제외 결과를 저장합니다.",
     )
-    st.session_state["orders_market_saved"] = market_choice
     exclude_market = market_choice == "예"
 
-    uploaded = st.file_uploader("비밀번호(0000) 엑셀 업로드 (.xlsx)", type=["xlsx"], key="orders_excel_uploader")
+    uploaded = st.file_uploader("비밀번호(0000) 엑셀 업로드 (.xlsx)", type=["xlsx"],
+                                key=f"orders_excel_uploader_{st.session_state.get('orders_visit', 0)}")
     if uploaded is None:
-        if st.session_state.get("orders_source_bytes") is None:
-            st.info("엑셀을 업로드하면 결과 표와 다운로드가 나타납니다.")
-            st.stop()
-        st.caption("마지막 업로드 파일: " + st.session_state.get("orders_source_name", ""))
-        if st.button("업로드 데이터 초기화"):
-            _invalidate_order_summary()
-            st.session_state.pop("orders_source_bytes", None)
-            st.session_state.pop("orders_source_name", None)
-            st.rerun()
-        uploaded_original_bytes = st.session_state["orders_source_bytes"]
-    else:
-        uploaded_original_bytes = uploaded.getvalue()
-        st.session_state["orders_source_bytes"] = uploaded_original_bytes
-        st.session_state["orders_source_name"] = uploaded.name
-
+        _invalidate_order_summary()
+        st.session_state.pop("orders_source_name", None)
+        st.info("엑셀을 업로드하면 결과 표와 다운로드가 나타납니다.")
+        st.stop()
+    uploaded_original_bytes = uploaded.getvalue()
+    st.session_state["orders_source_name"] = uploaded.name
 
     upload_day = datetime.now(KST_TZ).date()
     req_day = upload_day + timedelta(days=1)
@@ -4489,7 +4477,24 @@ def render_inventory_page():
 # =====================================================
 
 # =====================================================
+def _track_order_page(page):
+    # Keep summaries available to product totals and market output until re-entry.
+    state = st.session_state
+    previous = state.get("_last_order_page")
+    state["_last_order_page"] = page
+    if page != "excel_results" or previous == page:
+        return
+    _invalidate_order_summary()
+    for key in ("orders_source_bytes", "orders_source_name", "orders_market_saved",
+                "orders_market_choice", "orders_excel_save_to_drive_choice"):
+        state.pop(key, None)
+    state["orders_visit"] = state.get("orders_visit", 0) + 1
+
+
 page = st.session_state.get("page", "excel_results")
+_track_order_page(page)
+if page != "market":
+    st.session_state.pop("_allocation_draft", None)
 if page == "mapping_rules":
     render_mapping_rules_page()
 elif page == "product_totals":

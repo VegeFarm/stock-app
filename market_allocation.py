@@ -430,11 +430,40 @@ def render(cfg,a):
     frame=pd.DataFrame(rows,index=pd.Index(names,name='상품명'))
     frame['최소재고']=frame['최소재고'].astype('Int64')
     signature=sha256(json.dumps([names,rows,[binding(links[n]) for n in names]],ensure_ascii=False).encode()).hexdigest()[:20]
-    with st.form('market_allocation_form_'+signature):
-        edited=st.data_editor(frame,hide_index=True,num_rows='fixed',use_container_width=True,disabled=['장보기 옵션','_index'],column_config={'배분비율':st.column_config.NumberColumn('배분비율',min_value=0,max_value=100,step=1,format='%g%%',required=True),'최소재고':st.column_config.NumberColumn('최소재고',min_value=0,max_value=99999999,step=1,format='%d',required=False,help='빈칸: 항상 보충 / 0: 품절 시만 / 숫자: 해당 수량 이하일 때 보충'),'최대재고':st.column_config.NumberColumn('최대재고',min_value=0,max_value=99999999,step=1,format='%d',required=True),'사용':st.column_config.CheckboxColumn('사용',required=True)},key='market_allocation_editor_'+signature)
+    draft = st.session_state.get('_allocation_draft')
+    if draft and draft['signature'] != signature:
+        st.session_state.pop('_allocation_draft', None)
+        st.warning('상품목록 또는 설정이 변경되어 저장하지 않은 일괄 변경을 취소했습니다.')
+        draft = None
+    revision = draft['revision'] if draft else 0
+    if draft:
+        frame = draft['frame'].copy()
+    with st.form('market_allocation_form_'+signature, enter_to_submit=False):
+        entry, action = st.columns([1, 2], vertical_alignment='bottom')
+        rate = entry.number_input('장보기 배분비율 (%)', min_value=0, max_value=100,
+                                  value=20, step=1, key='allocation_bulk_rate')
+        with action:
+            apply_all = st.form_submit_button('전체 상품에 적용', use_container_width=True)
+        st.caption('미사용 상품을 포함한 표 전체의 배분비율만 변경합니다. 개별 수정 후 저장하세요. 메뉴 이동 시 미저장 변경은 취소됩니다.')
+        if draft:
+            st.success(f"전체 {len(names)}개 상품에 {draft['rate']}% 일괄 적용 · 저장 전")
+        edited=st.data_editor(frame,hide_index=True,num_rows='fixed',use_container_width=True,disabled=['장보기 옵션','_index'],column_config={'배분비율':st.column_config.NumberColumn('배분비율',min_value=0,max_value=100,step=1,format='%g%%',required=True),'최소재고':st.column_config.NumberColumn('최소재고',min_value=0,max_value=99999999,step=1,format='%d',required=False,help='빈칸: 항상 보충 / 0: 품절 시만 / 숫자: 해당 수량 이하일 때 보충'),'최대재고':st.column_config.NumberColumn('최대재고',min_value=0,max_value=99999999,step=1,format='%d',required=True),'사용':st.column_config.CheckboxColumn('사용',required=True)},key=f'market_allocation_editor_{signature}_{revision}')
         save=st.form_submit_button('💾 자동배분 규칙 저장',use_container_width=True,type='primary')
+    if apply_all:
+        if not 0 <= rate <= 100:
+            st.error('배분비율은 0~100 사이로 입력하세요.')
+            return
+        staged = edited.copy()
+        staged['배분비율'] = float(rate)
+        st.session_state['_allocation_draft'] = {
+            'signature': signature, 'revision': revision + 1, 'rate': rate, 'frame': staged,
+        }
+        st.rerun()
     if save:
         latest=read_bulk(); mc=market.load_config(); current=eligible(latest,mc,matcher)
         if latest!=bulk or {n:binding(o) for n,o in current.items()}!={n:binding(o) for n,o in links.items()}: raise ValueError('상품목록/설정이 변경되었습니다. 다시 확인하세요.')
         apply_rule_edits(latest,current,edited,names)
-        write_bulk(latest); st.success('자동배분 규칙 저장 완료'); st.rerun()
+        write_bulk(latest)
+        st.session_state.pop('_allocation_draft', None)
+        st.success('자동배분 규칙 저장 완료')
+        st.rerun()
