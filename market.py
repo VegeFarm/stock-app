@@ -14,7 +14,14 @@ MARKET_LABEL = '천원의장보기'
 NORMAL_LABEL = '채소팜상품'
 CATEGORIES = ['샐러드·쌈채소', '생허브·시트러스', '요리채소·가니쉬']
 UNITS = ('g','통','개','팩','봉','단','박스')
-SPEC = re.compile(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s*(kg|g|통|개|팩|봉|단|박스)', re.I)
+SPEC = re.compile(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s*(kg|g|통|개|팩|봉|단|박스|(?:box|pack|ea)(?![a-z]))', re.I)
+
+
+SALE_SUFFIXES = {"box": "박스", "pack": "팩", "ea": "개"}
+
+
+def normalize_sale_suffix(spec):
+    return re.sub(r"(?<=\d)(?:box|pack|ea)$", lambda m: SALE_SUFFIXES[m[0].lower()], spec, flags=re.I)
 
 
 def is_market(value):
@@ -25,7 +32,7 @@ def option_text(value):
     s = str(value or '').strip()
     if is_market(s):
         s = s[len(PREFIX):].lstrip(' :：')
-    return re.sub(r'^\s*\d+\s*[.)]\s*', '', s).strip()
+    return re.sub(r'^\s*\d+\s*(?:\.(?!\d)|\))\s*', '', s).strip()
 
 
 def invoice_kind(value):
@@ -42,7 +49,7 @@ def spec_amount(value):
     if n <= 0:
         raise ValueError(f'잘못된 판매 규격: {value}')
     if u == 'kg': u,n='g',n*1000
-    return u, n
+    return SALE_SUFFIXES.get(u, u), n
 
 
 def market_match(value,matcher):
@@ -93,7 +100,7 @@ def option_fields(value):
     if len(matches)==1 and '~' not in label:
         m=matches[0]
         name=label[:m.start()].strip() or label
-        spec=re.sub(r'\s+', '', m.group(0)).replace(',','')
+        spec=normalize_sale_suffix(re.sub(r'\s+', '', m.group(0)).replace(',',''))
     else:
         name=label; spec='확인 필요'
     return label,name,spec

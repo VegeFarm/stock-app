@@ -17,6 +17,7 @@ from typing import Optional, Tuple, List, Dict
 import pandas as pd
 import streamlit as st
 import farm_bridge
+import shared_rules
 import openpyxl
 from openpyxl.styles import Font
 import requests
@@ -245,41 +246,9 @@ def load_rules_text() -> str:
         except Exception:
             pass
 
-    return """# TYPE,상품명,값
-# 팩(PACK),상품명,팩_기준_g(=1팩이 몇 g인지)  ex) 500 / 500g / 0.5kg
-# 박스(BOX),상품명,박스_기준_kg(=1박스가 몇 kg인지) ex) 2 / 2kg / 2000g
-# 개(EA),상품명,1개_기준_g(=1개가 몇 g인지) ex) 1kg / 500g
-#
-# ✅ 출력 규칙
-# - 화면/결과는 모두 숫자만 출력(단위 글자 없음)
-# - BOX 등록 상품은 1 미만이어도 나눠서 표시 (예: 600g / 2000g = 0.3)
-
-# --- 팩 (자주 쓰는 것들) ---
-팩,건대추,500
-팩,방울토마토,500
-팩,양송이,500
-팩,완숙토마토,1kg
-
-# --- 개 (자주 쓰는 것들) ---
-개,깐마늘,1kg
-개,청피망,500
-
-# --- 박스 (총중량 ÷ 2kg => 박스) ---
-박스,래디쉬,2
-박스,적근대,2
-박스,비타민,2
-박스,쌈샐러리,2
-박스,잎로메인,2
-박스,적겨자,2
-박스,적근대,2
-박스,적치커리,2
-박스,청치커리,2
-박스,케일,2
-박스,통로메인,2
-박스,향나물,2
-박스,뉴그린,2
-박스,청경채,4
-"""
+    # A fresh install can start with the supplied rules, without seeding or
+    # overwriting the operator's persistent rules.txt.
+    return Path(__file__).with_name("initial_unit_rules.txt").read_text(encoding="utf-8-sig")
 
 
 def save_rules_text(text: str) -> None:
@@ -502,11 +471,11 @@ def extract_total_variant(name):
     """Keep first sale unit, including boxes; parenthetic weights are not extra units."""
     text = str(name or "").replace("㎏", "kg")
     text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
-    m = re.search(r"\d+(?:\.\d+)?\s*(?:kg\s*~\s*\d+(?:\.\d+)?\s*kg|kg\s*\d+(?:\.\d+)?\s*g|kg|g|박스|개|통|단|봉|팩)", text, re.I)
+    m = re.search(r"\d+(?:\.\d+)?\s*(?:kg\s*~\s*\d+(?:\.\d+)?\s*kg|kg\s*\d+(?:\.\d+)?\s*g|kg|g|박스|개|통|단|봉|팩|(?:box|pack|ea)(?![a-z]))", text, re.I)
     if not m:
         return extract_variant(text)
     spec = re.sub(r"\s+", "", m.group(0)).lower()
-    return spec.split("~", 1)[-1]
+    return market.normalize_sale_suffix(spec.split("~", 1)[-1])
 
 
 def normalize_text(s) -> str:
@@ -2848,6 +2817,7 @@ def order_summary(base, bundle_units, default_unit):
 
 def parse_total_spec(spec):
     text = re.sub(r"\s+", "", str(spec)).replace("㎏", "kg").replace(",", "").lower()
+    text = market.normalize_sale_suffix(text)
     compound = re.fullmatch(r"(\d+(?:\.\d+)?)kg(\d+(?:\.\d+)?)g", text)
     if compound:
         amount = Decimal(compound[1]) * 1000 + Decimal(compound[2])
@@ -2871,7 +2841,7 @@ def display_total_number(amount, unit):
     return decimal_text(rounded)
 
 
-def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal_pack):
+def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal_pack, counted=None):
     quantities, unknown = defaultdict(lambda: defaultdict(Decimal)), defaultdict(list)
     if summary is None or summary.empty:
         return {}, [], []
@@ -2896,6 +2866,14 @@ def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal
         steps = []
         if unknown[name]:
             error = "판매 규격 확인 필요"
+        elif counted and name in counted:
+            # A count-only rule (e.g. 1 avocado) has no implied weight.
+            target = counted[name]
+            if set(totals) - {target}:
+                error = f"{target} 단위만 등록 가능합니다. 매입관리의 판매 규격을 확인하세요."
+            else:
+                value = totals.get(target, Decimal(0))
+                steps = ["기존 수량 유지"]
         elif len(expr) > 1:
             error = "최종 재고 단위를 하나만 설정하세요"
         elif any(u in sale_rules and sale_rules[u] != size for u, size in expr.items()):
@@ -2931,7 +2909,7 @@ def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal
         if error is None and value is not None:
             if target == "팩" and not allow_decimal_pack and value != value.to_integral_value():
                 error = "팩 소수 허용 체크 필요"
-            elif target == "개" and expr and value != value.to_integral_value():
+            elif target == "개" and (expr or (counted and name in counted)) and value != value.to_integral_value():
                 error = "개 단위 환산 결과가 정수가 아님 — 기준 확인 필요"
         if error is not None or value is None:
             message = error or "환산 수량 확인 필요"
@@ -2947,13 +2925,24 @@ def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal
     return results, issues, details
 
 
-def combined_order_summary(rule_text, allow_decimal_pack=False):
+def combined_order_summary(rule_text, allow_decimal_pack=False, shared=None):
     normal = st.session_state.get("product_total_normal_summary", st.session_state.get("market_normal_summary", st.session_state.get("excel_summary_df")))
     small = st.session_state.get("market_summary")
     frames = [x for x in (normal, small) if x is not None and not x.empty]
     combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["제품명", "구분", "수량"])
-    expression, sale, rule_issues = read_total_unit_rules(rule_text)
-    results, issues, details = calculate_unit_totals(combined, st.session_state.get("excel_default_unit", "개"), expression, sale, allow_decimal_pack)
+    shared = shared or shared_rules.Snapshot()
+    if shared.enabled and not combined.empty:
+        # Match stock aliases exactly as the inventory endpoint does.
+        aliases = {name.lower(): name for name in shared.items}
+        combined["제품명"] = combined["제품명"].map(lambda s: aliases.get(str(s).strip().lower(), s))
+    expression, sale, rule_issues = shared_rules.merge(rule_text, shared, read_total_unit_rules)
+    results, issues, details = calculate_unit_totals(
+        combined, st.session_state.get("excel_default_unit", "개"), expression, sale,
+        allow_decimal_pack, counted=shared.counted,
+    )
+    if shared.enabled:
+        combined.attrs["rulesVersion"] = shared.version
+        combined.attrs["rulesStale"] = shared.stale
     issues = rule_issues + issues
     bad = st.session_state.get("market_order_issues")
     if bad is not None and not bad.empty:
@@ -3890,32 +3879,104 @@ def render_reship_page():
                     key="reship_pdf_download",
                 )
 
-@measured("render_product_totals_page")
-def render_product_totals_page():
-    st.title("🧾 제품별 합계")
-    st.caption("주문 엑셀을 바탕으로 합계를 계산합니다. 왼쪽 규칙 메뉴는 엑셀 없이도 설정할 수 있습니다.")
+@lru_cache(maxsize=1)
+def _unit_snapshot():
+    # Defined by this Streamlit script, so scoped to this run only. No order
+    # data or credentials are written to the shared rule cache.
+    return shared_rules.fetch(farm_bridge, Path(RULES_FILE).parent)
 
-    default_unit = st.session_state.get("excel_default_unit", "개")
 
-    # (1) PACK/BOX/EA 규칙 사이드바 (1번 코드 유지)
-    if "rules_text" not in st.session_state:
-        st.session_state["rules_text"] = load_rules_text()
+def _market_context():
+    """Preserve existing market algorithms while sharing the same sale factors."""
+    def load_market_text():
+        text = load_rules_text()
+        source = _unit_snapshot()
+        if source.warning:
+            st.warning(source.warning)
+        # Include the shared version in the marketplace pricing cache key.
+        return text + "\n# shared_version: " + source.version if source.enabled else text
 
-    # 위젯 키는 페이지 이동 시 정리될 수 있으므로 별도 세션 키에 보관합니다.
-    decimal_key = "product_total_decimal_options"
-    if decimal_key not in st.session_state:
-        st.session_state[decimal_key] = read_rule_decimal_options(st.session_state["rules_text"])
+    def parse_market_text(text):
+        return shared_rules.merge(text, _unit_snapshot(), read_total_unit_rules)
 
-    def _remember_decimal_options():
-        st.session_state[decimal_key] = {
-            "pack": bool(st.session_state["allow_decimal_pack"]),
-            "box": bool(st.session_state["allow_decimal_box"]),
-        }
+    return dict(globals(), load_rules_text=load_market_text, read_total_unit_rules=parse_market_text)
 
-    for widget_key, option_key in (("allow_decimal_pack", "pack"), ("allow_decimal_box", "box")):
-        if widget_key not in st.session_state:
-            st.session_state[widget_key] = st.session_state[decimal_key][option_key]
 
+def _unit_caption(unit, grams):
+    if grams is None:
+        return "1" + unit
+    if unit == "kg":
+        return "kg"
+    if unit == "박스":
+        return decimal_text(grams / 1000) + "kg/박스"
+    return decimal_text(grams) + "g/" + unit
+
+
+def _render_shared_rules(text, shared, defaults):
+    expression, sale, _ = shared_rules.merge(text, shared, read_total_unit_rules)
+    changed = shared_rules.differences(text, shared, read_total_unit_rules)
+    counted = shared.counted
+    names = sorted(set(expression) | set(sale) | set(shared.items))
+    with st.sidebar:
+        if shared.warning:
+            st.warning(shared.warning)
+        with st.expander("⚙️ 상품 환산규칙", expanded=bool(changed)):
+            st.caption(("마지막 동기화 기준" if shared.stale else "🟢 매입관리 연동") + " · 조회 전용")
+            if changed:
+                st.info("기존 stock 설정과 달라 매입관리 기준으로 적용된 상품 · " + ", ".join(changed))
+            st.link_button("규칙 관리 ↗", farm_bridge.URL + "/rules", use_container_width=True)
+            query = st.text_input("상품명 검색", key="unit_lookup", placeholder="상품명 검색", label_visibility="collapsed")
+            shown = [name for name in names if query.strip().casefold() in name.casefold()]
+            rows = []
+            for name in shown:
+                if name in counted:
+                    output = "1" + counted[name]
+                else:
+                    output = ", ".join(_unit_caption(u, g) for u, g in expression.get(name, {}).items()) or "kg"
+                weights = [_unit_caption(u, g) for u, g in sale.get(name, {}).items()]
+                rows.append({"상품명": name, "합계 기준": output, "판매 환산": ", ".join(weights) or "—",
+                             "출처": "매입관리" if name in shared.items else "stock"})
+            if rows:
+                st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True,
+                             height=min(340, 38 + 35 * len(rows)))
+            else:
+                st.caption("해당 상품이 없습니다.")
+            st.caption(f"공유 {len(shared.items)}개 · 기존 stock {len(names) - len(shared.items)}개")
+            st.button("규칙 새로고침", key="refresh_unit_rules", use_container_width=True)
+
+            # These stock-only preferences never modify purchase rules or the original TXT.
+            path = Path(RULES_FILE).with_name("stock_decimal_options.json")
+            key = "shared_decimal_options"
+            if key not in st.session_state:
+                settings = dict(defaults)
+                try:
+                    stored = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(stored, dict):
+                        settings.update({k: stored[k] for k in ("pack", "box") if type(stored.get(k)) is bool})
+                except (OSError, ValueError):
+                    pass
+                st.session_state[key] = settings
+            def remember_options():
+                st.session_state[key] = {"pack": st.session_state["shared_decimal_pack"],
+                                         "box": st.session_state["shared_decimal_box"]}
+            for unit in ("pack", "box"):
+                widget = "shared_decimal_" + unit
+                if widget not in st.session_state:
+                    st.session_state[widget] = st.session_state[key][unit]
+            st.markdown("**stock 소수 설정**")
+            pack = st.checkbox("팩 소수 허용", key="shared_decimal_pack", on_change=remember_options)
+            box = st.checkbox("박스 소수 허용", key="shared_decimal_box", on_change=remember_options,
+                              help="기존과 같이 박스는 체크 여부와 관계없이 소수 환산합니다.")
+            if st.button("소수 설정 저장", key="save_shared_decimals", use_container_width=True):
+                try:
+                    shared_rules.save_json_atomic(path, {"pack": pack, "box": box})
+                    st.success("stock 소수 설정을 저장했습니다.")
+                except OSError:
+                    st.warning("소수 설정을 저장하지 못했습니다. 현재 화면에만 적용됩니다.")
+            return pack
+
+
+def _render_local_rule_editors(decimal_key, _remember_decimal_options):
     with st.sidebar:
         with st.expander("⚙️ 제품별 합계 표현 규칙", expanded=False):
             st.caption("재고파악에 등록할 기준 단위를 설정합니다. 예: 500g = 1팩, 4kg = 1박스.")
@@ -4086,6 +4147,46 @@ def render_product_totals_page():
                     st.error(f"저장 실패: {exc}")
             sale_c2.download_button("규칙 백업", data=rules_to_save.encode("utf-8"), file_name="판매 단위 환산 규칙.txt", mime="text/plain", key="sale_rules_backup")
 
+    return allow_decimal_pack
+
+
+@measured("render_product_totals_page")
+def render_product_totals_page():
+    st.title("🧾 제품별 합계")
+    st.caption("주문 엑셀을 바탕으로 합계를 계산합니다. 왼쪽 규칙 메뉴는 엑셀 없이도 확인할 수 있습니다.")
+
+    default_unit = st.session_state.get("excel_default_unit", "개")
+
+    # (1) PACK/BOX/EA 규칙 사이드바 (1번 코드 유지)
+    if "rules_text" not in st.session_state:
+        st.session_state["rules_text"] = load_rules_text()
+
+    # 위젯 키는 페이지 이동 시 정리될 수 있으므로 별도 세션 키에 보관합니다.
+    decimal_key = "product_total_decimal_options"
+    if decimal_key not in st.session_state:
+        st.session_state[decimal_key] = read_rule_decimal_options(st.session_state["rules_text"])
+
+    def _remember_decimal_options():
+        st.session_state[decimal_key] = {
+            "pack": bool(st.session_state["allow_decimal_pack"]),
+            "box": bool(st.session_state["allow_decimal_box"]),
+        }
+
+    for widget_key, option_key in (("allow_decimal_pack", "pack"), ("allow_decimal_box", "box")):
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = st.session_state[decimal_key][option_key]
+
+    shared = _unit_snapshot()
+    if shared.enabled:
+        allow_decimal_pack = _render_shared_rules(st.session_state["rules_text"], shared, st.session_state[decimal_key])
+        if st.sidebar.checkbox("기존 stock 규칙 관리", key="edit_local_rules_while_shared"):
+            st.sidebar.caption("출처가 stock인 상품만 여기서 수정하세요. 공유 상품과 소수 설정은 위 상품 환산규칙이 우선합니다. 기존 TXT를 백업하거나 복원할 수도 있습니다.")
+            _render_local_rule_editors(decimal_key, _remember_decimal_options)
+    else:
+        if shared.warning:
+            st.sidebar.warning(shared.warning)
+        allow_decimal_pack = _render_local_rule_editors(decimal_key, _remember_decimal_options)
+
     summaries = (st.session_state.get("excel_summary_df"), st.session_state.get("market_summary"))
     if not any(df is not None and not df.empty for df in summaries):
         st.info("먼저 [📥 엑셀 업로드] 페이지에서 엑셀을 업로드해 주세요.")
@@ -4095,7 +4196,7 @@ def render_product_totals_page():
         return
 
     summary_df, market_issues = combined_order_summary(
-        st.session_state["rules_text"], allow_decimal_pack=allow_decimal_pack,
+        st.session_state["rules_text"], allow_decimal_pack=allow_decimal_pack, shared=shared,
     )
     totals = summary_df.attrs["unit_total_results"]
     df_long = pd.DataFrame([{"제품명": name, "합계": r["display"]} for name, r in totals.items()], columns=["제품명", "합계"])
@@ -4137,10 +4238,12 @@ def render_product_totals_page():
                 use_container_width=True,
             )
         with c3:
-            if st.button("📦 재고등록", use_container_width=True, disabled=bool(market_issues) or register_df.empty):
+            if st.button("📦 재고등록", use_container_width=True, disabled=shared.stale or bool(market_issues) or register_df.empty):
                 st.session_state["show_register_panel"] = True
 
-        if st.session_state.get("show_register_panel") and not market_issues and not register_df.empty:
+        if shared.stale:
+            st.warning("마지막 동기화된 규칙으로 계산했습니다. 매입관리 연결을 복구한 후 재고등록을 진행하세요.")
+        if st.session_state.get("show_register_panel") and not market_issues and not register_df.empty and not shared.stale:
             st.markdown("#### 📝 재고등록 (1차/2차/3차)")
             target = st.radio("등록할 차수", ["1차", "2차", "3차"], horizontal=True, key="register_target")
             add_mode = st.checkbox("기존 값에 누적(더하기)", value=False, key="register_add_mode")
@@ -4515,10 +4618,10 @@ elif page == "reship":
     render_reship_page()
 elif page == "bulk_stock":
     from stock import render_bulk_stock_page
-    render_bulk_stock_page(globals())
+    render_bulk_stock_page(_market_context())
 elif page == "market":
     from market_ui import render_market_page
-    render_market_page(globals())
+    render_market_page(_market_context())
 elif page == "sales_calc":
     from sales import render_sales_calc_page
     render_sales_calc_page()

@@ -17,12 +17,12 @@ def api(route, body=None):
     headers={"Authorization":"Bearer "+TOKEN,"X-Farm":"1"}
     try:
         r=requests.request("GET" if body is None else "POST", URL+"/api/"+route,
-                           json=body,headers=headers,timeout=(6,35),allow_redirects=False)
+                           json=body,headers=headers,timeout=(3,6) if route=="unit-rules" else (6,35),allow_redirects=False)
         result=r.json()
     except (requests.RequestException,ValueError):
         raise RuntimeError("응답 미확인 · 재고 앱의 변경 이력을 확인하세요.") from None
-    if r.status_code!=200:
-        raise ValueError(result.get("error","연결 설정을 확인하세요."))
+    if r.status_code!=200 or not isinstance(result,dict):
+        raise ValueError(result.get("error","연결 설정을 확인하세요.") if isinstance(result,dict) else "응답 형식을 확인하세요.")
     return result
 
 def build_lines(details):
@@ -54,6 +54,9 @@ def transmit(st,body):
                " · "+body["date"]+" "+str(body["w"]+1)+"차 · 구글시트 상태는 재고관리에서 확인하세요.")
 
 def registration(st,summary,target,add):
+    if summary.attrs.get("rulesStale"):
+        st.warning("매입관리의 최신 환산규칙을 확인한 뒤 등록하세요.")
+        return
     if st.session_state.get("farm_pending"):
         p=st.session_state["farm_pending"]
         st.warning(f"결과 미확인 · {p['date']} {p['w']+1}차 / {p['requestId'][:10]}")
@@ -87,6 +90,9 @@ def registration(st,summary,target,add):
             st.warning("이 작업일에 같은 파일로 이미 등록했습니다. 추가 등록 여부를 확인하세요.")
         body=dict(date=d["date"],version=d["version"],w=w,add=bool(add),lines=lines,source=source,
                   exclude=bool(excluded),repeat=repeat)
+        if summary.attrs.get("rulesVersion"):
+            # This is the actual calculation's version, not a newly fetched one.
+            body["rulesVersion"]=summary.attrs["rulesVersion"]
         tag=hashlib.sha256(repr(body).encode()).hexdigest()[:20]
         colR1, colR2 = st.columns([1, 3])
         with colR1:
@@ -99,7 +105,7 @@ def registration(st,summary,target,add):
             return
         if st.session_state.get("farm_seen")!=tag:
             st.session_state["farm_seen"]=tag
-            st.error("작업일 또는 재고가 변경되었습니다. 확인 후 다시 등록하세요.")
+            st.error("작업일, 재고 또는 환산규칙이 변경되었습니다. 확인 후 다시 등록하세요.")
             return
         st.session_state.pop("farm_seen",None)
         body["requestId"]=uuid.uuid4().hex
