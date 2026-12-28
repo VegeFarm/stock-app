@@ -16,6 +16,7 @@ from typing import Optional, Tuple, List, Dict
 
 import pandas as pd
 import streamlit as st
+import farm_bridge
 import openpyxl
 from openpyxl.styles import Font
 import requests
@@ -3077,6 +3078,7 @@ def render_excel_results_page():
         st.info("엑셀을 업로드하면 결과 표와 다운로드가 나타납니다.")
         st.stop()
     uploaded_original_bytes = uploaded.getvalue()
+    st.session_state["farm_file_id"] = hashlib.sha256(uploaded_original_bytes).hexdigest()
     st.session_state["orders_source_name"] = uploaded.name
 
     upload_day = datetime.now(KST_TZ).date()
@@ -4143,26 +4145,29 @@ def render_product_totals_page():
             target = st.radio("등록할 차수", ["1차", "2차", "3차"], horizontal=True, key="register_target")
             add_mode = st.checkbox("기존 값에 누적(더하기)", value=False, key="register_add_mode")
 
-            colR1, colR2 = st.columns([1, 3])
-            with colR1:
-                do_reg = st.button("✅ 등록", use_container_width=True, key="do_register_btn")
-            with colR2:
-                st.caption("※ 재고관리 표에 **이미 존재하는 상품명만** 등록됩니다. (없는 상품은 제외)")
+            if farm_bridge.ENABLED:
+                farm_bridge.registration(st, summary_df, target, add_mode)
+            else:
+                colR1, colR2 = st.columns([1, 3])
+                with colR1:
+                    do_reg = st.button("✅ 등록", use_container_width=True, key="do_register_btn")
+                with colR2:
+                    st.caption("※ 재고관리 표에 **이미 존재하는 상품명만** 등록됩니다. (없는 상품은 제외)")
 
-            if do_reg:
-                sum_df = st.session_state.get("last_sum_df_long")
-                updated, skipped = register_sum_to_inventory(sum_df, target_col=target, add_mode=add_mode)
-                sync_ok, sync_msg = sync_inventory_to_google_sheet(sum_df, target_col=target, add_mode=add_mode)
-                st.session_state["show_register_panel"] = False
+                if do_reg:
+                    sum_df = st.session_state.get("last_sum_df_long")
+                    updated, skipped = register_sum_to_inventory(sum_df, target_col=target, add_mode=add_mode)
+                    sync_ok, sync_msg = sync_inventory_to_google_sheet(sum_df, target_col=target, add_mode=add_mode)
+                    st.session_state["show_register_panel"] = False
 
-                if skipped:
-                    st.warning("등록 제외(재고관리 상품명 없음): " + ", ".join(sorted(set(skipped))))
-                st.success(f"{target}에 등록 완료! (반영 행: {updated})")
-                if sync_ok:
-                    st.info(sync_msg)
-                else:
-                    st.warning(sync_msg)
-                st.info("📦 사이드바의 '재고관리'로 이동하면 확인할 수 있어요.")
+                    if skipped:
+                        st.warning("등록 제외(재고관리 상품명 없음): " + ", ".join(sorted(set(skipped))))
+                    st.success(f"{target}에 등록 완료! (반영 행: {updated})")
+                    if sync_ok:
+                        st.info(sync_msg)
+                    else:
+                        st.warning(sync_msg)
+                    st.info("📦 사이드바의 '재고관리'로 이동하면 확인할 수 있어요.")
 
         if pillow_missing and sum_page_count > 1:
             st.warning("⚠️ Pillow(PIL)가 없어 제품별합계 스크린샷은 1페이지만 PNG로 저장됩니다. 전체를 1장으로 합치려면 Pillow 설치가 필요합니다.")
@@ -4172,6 +4177,8 @@ def render_product_totals_page():
 
 @measured("render_inventory_page")
 def render_inventory_page():
+    if farm_bridge.ENABLED:
+        return farm_bridge.inventory_page(st, pd, inventory_df_to_xlsx_bytes)
     st.title("재고관리")
 
     # ---- 📁 내보내기 폴더(재고관리에서만 표시) ----
