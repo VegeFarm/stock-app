@@ -72,9 +72,9 @@ def registration(st,summary,target,add):
         if not source:
             st.warning("주문 원본을 다시 업로드하세요.")
             return
-        st.info(f"작업일 {d['date']} · {target} · "+("기존 값에 누적" if add else "차수 전체 대체 · 없는 품목은 0"))
-        if d["date"]!=datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat():
-            st.warning("한국 날짜와 재고 작업일이 다릅니다. 작업일을 확인하세요.")
+        today=datetime.now(ZoneInfo("Asia/Seoul")).date().isoformat()
+        if d["date"]!=today:
+            st.warning(f"한국 날짜 {today} · 재고 작업일 {d['date']} · {d['date']}에 등록됩니다.")
         if d["blockers"]:
             st.warning(" / ".join(d["blockers"]))
         excluded=[x["name"] for x in lines if x["name"].lower() not in aliases]
@@ -82,40 +82,28 @@ def registration(st,summary,target,add):
         if not matches:
             st.error("등록 대상이 없습니다. 재고 앱의 stock 이름을 확인하세요.")
             return
-        preview=[]
-        for name,row in aliases.items():
-            x=matches.get(name)
-            if not x and add:
-                continue
-            n=Decimal(x["qty"]) if x else Decimal(0)
-            old=Decimal(str(row["waves"][w]))
-            preview.append({"품목":row["name"],"재고 단위":row["unit"],"현재":float(old),
-                "주문 단위":x["unit"] if x else "—","등록 후":float(n+old if add else n)})
-        st.dataframe(preview,hide_index=True,use_container_width=True)
-        if excluded:
-            st.warning("관리 외 품목 제외 · "+", ".join(excluded))
         repeat=source in d.get("sources",[])
         if repeat:
             st.warning("이 작업일에 같은 파일로 이미 등록했습니다. 추가 등록 여부를 확인하세요.")
         body=dict(date=d["date"],version=d["version"],w=w,add=bool(add),lines=lines,source=source,
                   exclude=bool(excluded),repeat=repeat)
         tag=hashlib.sha256(repr(body).encode()).hexdigest()[:20]
-        with st.form("confirm_farm_"+tag,clear_on_submit=True):
-            ok=st.checkbox("작업일, 제외 품목과 등록 후 수량을 확인했습니다.")
-            submit=st.form_submit_button("✅ 등록")
-        if submit:
-            if not ok:
-                st.warning("등록 내용을 확인해 주세요.")
-                return
-            # A Streamlit rerun must never submit a newly fetched version blindly.
-            if st.session_state.get("farm_seen")!=tag:
-                st.error("재고가 변경되었습니다. 다시 확인 후 등록하세요.")
-                st.session_state["farm_seen"]=tag
-                return
-            body["requestId"]=uuid.uuid4().hex
-            transmit(st,body)
-        else:
+        colR1, colR2 = st.columns([1, 3])
+        with colR1:
+            do_reg = st.button("✅ 등록", use_container_width=True, key="do_register_btn")
+        with colR2:
+            st.caption("※ 재고관리 표에 **이미 존재하는 상품명만** 등록됩니다. (없는 상품은 제외)")
+
+        if not do_reg:
             st.session_state["farm_seen"]=tag
+            return
+        if st.session_state.get("farm_seen")!=tag:
+            st.session_state["farm_seen"]=tag
+            st.error("작업일 또는 재고가 변경되었습니다. 확인 후 다시 등록하세요.")
+            return
+        st.session_state.pop("farm_seen",None)
+        body["requestId"]=uuid.uuid4().hex
+        transmit(st,body)
     except (RuntimeError,ValueError,ArithmeticError) as e:
         st.error(str(e))
 
