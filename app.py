@@ -2866,14 +2866,14 @@ def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal
         steps = []
         if unknown[name]:
             error = "판매 규격 확인 필요"
-        elif counted and name in counted:
-            # A count-only rule (e.g. 1 avocado) has no implied weight.
-            target = counted[name]
-            if set(totals) - {target}:
-                error = f"{target} 단위만 등록 가능합니다. 매입관리의 판매 규격을 확인하세요."
-            else:
-                value = totals.get(target, Decimal(0))
-                steps = ["기존 수량 유지"]
+        elif (counted and name in counted) or hasattr(sale_rules, "ratios"):
+            if counted and name in counted:
+                target = counted[name]
+            try:
+                ratios = getattr(sale_rules, "ratios", sale_rules)
+                value, steps = shared_rules.count_total(totals, target, ratios, decimal_text)
+            except ValueError as exc:
+                error = str(exc)
         elif len(expr) > 1:
             error = "최종 재고 단위를 하나만 설정하세요"
         elif any(u in sale_rules and sale_rules[u] != size for u, size in expr.items()):
@@ -2921,6 +2921,8 @@ def calculate_unit_totals(summary, default_unit, expression, sale, allow_decimal
         calculation = " + ".join(steps)
         if grams is not None:
             calculation += f" = {decimal_text(grams)}g ÷ {decimal_text(target_g)}g"
+        elif (counted and name in counted) or hasattr(sale_rules, "ratios"):
+            calculation += f" = {decimal_text(value)}{target}"
         details.append({"상품명":name, "주문 합계":original, "환산 내역":calculation, "최종 단위":target, "등록 수량":decimal_text(value)})
     return results, issues, details
 
@@ -2935,6 +2937,11 @@ def combined_order_summary(rule_text, allow_decimal_pack=False, shared=None):
         # Match stock aliases exactly as the inventory endpoint does.
         aliases = {name.lower(): name for name in shared.items}
         combined["제품명"] = combined["제품명"].map(lambda s: aliases.get(str(s).strip().lower(), s))
+        # Unknown specs in linked products cannot be inferred to be one piece.
+        linked = {n for n, item in shared.items.items() if item["links"]}
+        if linked:
+            missing = combined["구분"].fillna("").astype(str).str.strip().isin(("", "-"))
+            combined.loc[combined["제품명"].isin(linked) & missing, "구분"] = "판매 규격 확인 필요"
     expression, sale, rule_issues = shared_rules.merge(rule_text, shared, read_total_unit_rules)
     results, issues, details = calculate_unit_totals(
         combined, st.session_state.get("excel_default_unit", "개"), expression, sale,
@@ -3907,8 +3914,8 @@ def _unit_caption(unit, grams):
         return "1" + unit
     if unit == "kg":
         return "kg"
-    if unit == "박스":
-        return decimal_text(grams / 1000) + "kg/박스"
+    if unit == "박스" or grams >= 1000:
+        return decimal_text(grams / 1000) + "kg/" + unit
     return decimal_text(grams) + "g/" + unit
 
 
@@ -3933,7 +3940,11 @@ def _render_shared_rules(text, shared, defaults):
                     output = "1" + counted[name]
                 else:
                     output = ", ".join(_unit_caption(u, g) for u, g in expression.get(name, {}).items()) or "kg"
-                weights = [_unit_caption(u, g) for u, g in sale.get(name, {}).items()]
+                item = shared.items.get(name)
+                weights = [_unit_caption(u, g) for u, g in (item["sales"] if item else sale.get(name, {})).items()]
+                if item:
+                    weights.extend(f"1{link['from']} = {decimal_text(link['amount'])}{link['to']}"
+                                   for link in item["links"])
                 rows.append({"상품명": name, "합계 기준": output, "판매 환산": ", ".join(weights) or "—",
                              "출처": "매입관리" if name in shared.items else "stock"})
             if rows:
@@ -3941,7 +3952,13 @@ def _render_shared_rules(text, shared, defaults):
                              height=min(340, 38 + 35 * len(rows)))
             else:
                 st.caption("해당 상품이 없습니다.")
-            st.caption(f"공유 {len(shared.items)}개 · 기존 stock {len(names) - len(shared.items)}개")
+            remaining = len(names) - len(shared.items)
+            if remaining:
+                st.caption(f"공유 {len(shared.items)}개 · 기존 stock {remaining}개")
+            st.download_button("기존 stock 규칙 백업", data=text.encode("utf-8"),
+                               file_name="기존 stock 환산규칙.txt", mime="text/plain",
+                               key="backup_original_rules", use_container_width=True,
+                               help="매입관리와 연동하기 전의 stock 설정 원본만 저장합니다.")
             st.button("규칙 새로고침", key="refresh_unit_rules", use_container_width=True)
 
             # These stock-only preferences never modify purchase rules or the original TXT.
@@ -4179,9 +4196,6 @@ def render_product_totals_page():
     shared = _unit_snapshot()
     if shared.enabled:
         allow_decimal_pack = _render_shared_rules(st.session_state["rules_text"], shared, st.session_state[decimal_key])
-        if st.sidebar.checkbox("기존 stock 규칙 관리", key="edit_local_rules_while_shared"):
-            st.sidebar.caption("출처가 stock인 상품만 여기서 수정하세요. 공유 상품과 소수 설정은 위 상품 환산규칙이 우선합니다. 기존 TXT를 백업하거나 복원할 수도 있습니다.")
-            _render_local_rule_editors(decimal_key, _remember_decimal_options)
     else:
         if shared.warning:
             st.sidebar.warning(shared.warning)

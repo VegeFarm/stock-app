@@ -1,6 +1,8 @@
 """Read-only purchase rules. Never edit, replace or re-serialize stock's rules.txt."""
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from math import gcd, lcm
 from pathlib import Path
 import hashlib
 import json
@@ -37,6 +39,101 @@ def _grams(value):
     return weight
 
 
+class UnitRatios(dict):
+    """Relative integer sizes. A weight is allowed only if present in this map."""
+    relative = True
+
+    @property
+    def basis(self):
+        return next((unit for unit, n in self.items() if n == 1), "환산수량")
+
+
+class LinkedWeights(dict):
+    """Keep ordinary gram values for display, plus exact ratios for calculations."""
+
+
+def _decimal(ratio):
+    return Decimal(ratio.numerator) / Decimal(ratio.denominator)
+
+
+def _resolve(unit, grams, sales, raw_links):
+    """Resolve 1 A = n B in either direction, without rounding intermediate ratios."""
+    if not isinstance(raw_links, list) or len(raw_links) > 5:
+        raise ValueError("상품당 수량 환산은 최대 5개입니다.")
+    links, seen = [], set()
+    for raw in raw_links:
+        if not isinstance(raw, dict):
+            raise ValueError("수량 환산 형식 오류")
+        a, b = raw.get("from"), raw.get("to")
+        if a not in COUNT_UNITS or b not in COUNT_UNITS or a == b:
+            raise ValueError("수량 환산 단위 오류")
+        pair = frozenset((a, b))
+        if pair in seen:
+            raise ValueError("수량 환산 단위 중복")
+        seen.add(pair)
+        amount = _grams(raw.get("amount"))
+        if amount < Decimal("0.00000001"):
+            raise ValueError("수량 환산값이 너무 작습니다.")
+        links.append({"from": a, "to": b, "amount": amount})
+
+    known = {u: Fraction(v) for u, v in sales.items()}
+    if grams is not None:
+        if unit in known and known[unit] != grams:
+            raise ValueError("판매 단위 중량 충돌")
+        known[unit] = Fraction(grams)
+    weighted = bool(known)
+    if not weighted:
+        known[unit] = Fraction(1)
+    for _ in range(len(links) + 1):
+        before = len(known)
+        for link in links:
+            a, b = link["from"], link["to"]
+            amount = Fraction(link["amount"])
+            if a in known and b in known:
+                if known[a] != known[b] * amount:
+                    raise ValueError("수량과 중량 환산이 일치하지 않습니다.")
+            elif a in known:
+                known[b] = known[a] / amount
+            elif b in known:
+                known[a] = known[b] * amount
+        if len(known) == before:
+            break
+    if unit not in known or any(a not in known or b not in known for a, b in seen):
+        raise ValueError("합계 기준에 연결되지 않은 수량 환산이 있습니다.")
+    if weighted:
+        sizes = LinkedWeights({u: _decimal(v) for u, v in known.items()})
+        grams = sizes.pop(unit)
+        known.update(g=Fraction(1), kg=Fraction(1000))
+    if links or not weighted:
+        # Scale all dimensions together. Preserve 1/150 and repeating
+        # weights such as 1,000g divided over six pieces without rounding.
+        scale = lcm(*(v.denominator for v in known.values()))
+        nums = {u: int(v * scale) for u, v in known.items()}
+        divisor = gcd(*nums.values())
+        ratios = UnitRatios({u: Decimal(v // divisor) for u, v in nums.items()})
+        if weighted:
+            sizes.ratios = ratios
+        else:
+            sizes = ratios
+    return {"unit": unit, "grams": grams, "sales": sales, "links": links, "factors": sizes}
+
+
+def count_total(totals, target, factors, render):
+    if set(totals) - set(factors):
+        raise ValueError(f"{target} 단위로 환산할 수 없습니다. 매입관리의 판매 규격을 확인하세요.")
+    total = sum((Fraction(q) * Fraction(factors[u]) for u, q in totals.items()), Fraction(0))
+    steps = []
+    for u, q in totals.items():
+        ratio = Fraction(factors[u]) / Fraction(factors[target])
+        part = f"{render(q)}{u}"
+        if ratio.numerator != 1:
+            part += f" × {ratio.numerator}"
+        if ratio.denominator != 1:
+            part += f" ÷ {ratio.denominator}"
+        steps.append(part)
+    return _decimal(total / Fraction(factors[target])), steps
+
+
 def parse(payload):
     """Validate the entire response before any item from it can take effect."""
     if not isinstance(payload, dict) or type(payload.get("enabled")) is not bool:
@@ -69,9 +166,7 @@ def parse(payload):
         if not isinstance(sales, dict) or any(u not in COUNT_UNITS for u in sales):
             raise ValueError("판매 단위 오류")
         sales = {u: _grams(g) for u, g in sales.items()}
-        if (grams is None and sales) or (unit in sales and grams != sales[unit]):
-            raise ValueError("판매 단위 중량 충돌")
-        items[name] = {"unit": unit, "grams": grams, "sales": sales}
+        items[name] = _resolve(unit, grams, sales, row.get("links", []))
     return Snapshot(version, items)
 
 
@@ -134,8 +229,8 @@ def merge(text, shared, read_local):
     for name, item in shared.items.items():
         if item["grams"] is not None:
             expression[name] = {item["unit"]: item["grams"]}
-        if item["sales"]:
-            sale[name] = dict(item["sales"])
+        if item["factors"]:
+            sale[name] = item["factors"]
     return expression, sale, errors
 
 

@@ -130,6 +130,11 @@ def specs(text):
 
 def common_sizes(texts,fs):
     pairs=[specs(t) for t in texts]
+    if getattr(fs, "relative", False):
+        if any(u not in fs for u,q in pairs):
+            raise ValueError("개수와 중량은 별도의 환산 규칙이 필요합니다.")
+        if len({u for u,q in pairs}) > 1:
+            return fs.basis, [q*fs[u] for u,q in pairs]
     if len({u for u,q in pairs})==1: return pairs[0][0],[q for u,q in pairs]
     out=[]
     for u,q in pairs:
@@ -345,7 +350,12 @@ def combined_display(cfg,normal,options,ctx,normal_rows=None):
             raw=out.get(name,'0'); m=re.fullmatch(r'(\d+(?:\.\d+)?)(.*)',raw)
             if not m: raise ValueError('일반 재고 단위 확인 필요')
             q=D(m[1]); u=m[2]; fs=factors(p,opts[0],ctx)
+            u = market.SALE_SUFFIXES.get(u.lower(), u)
             pairs=[specs(o['label']) for o in opts]
+            def check_units(units):
+                if getattr(fs, "relative", False) and any(v and v not in fs for v in units):
+                    raise ValueError("개수와 중량은 별도의 환산 규칙이 필요합니다.")
+            check_units([u] + [v for v, n in pairs])
             if normal_rows is not None:
                 # Follow the original bulk rule scopes, but use a common unit for mixed normal SKUs.
                 kw=str(p.get('keyword') or name)
@@ -364,8 +374,10 @@ def combined_display(cfg,normal,options,ctx,normal_rows=None):
                         v,n=specs(max(matches)[1])
                     normal_specs.append((v,n,stock))
                 if normal_specs:
+                    check_units([v for v, n, stock in normal_specs])
                     u=u or normal_specs[0][0]
                     def grams(v):
+                        if getattr(fs, 'relative', False): return fs[v]
                         if v=='g': return D(1)
                         if v=='kg': return D(1000)
                         if v not in fs: raise ValueError(f'{v} 판매 단위 환산 규칙 필요')
@@ -375,6 +387,7 @@ def combined_display(cfg,normal,options,ctx,normal_rows=None):
             if not u and q==0: u='kg' if pairs[0][0]=='g' else pairs[0][0]
             if not u: raise ValueError('일반 재고 단위 확인 필요')
             def gram(unit):
+                if getattr(fs, 'relative', False): return fs[unit]
                 if unit=='kg': return D(1000)
                 if unit=='g': return D(1)
                 if unit not in fs: raise ValueError(f'{unit} 판매 단위 환산 규칙 필요')

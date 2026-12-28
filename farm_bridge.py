@@ -15,6 +15,8 @@ def api(route, body=None):
     if not URL.startswith("https://") or len(TOKEN)<32:
         raise ValueError("INVENTORY_API_URL 및 STOCK_API_TOKEN을 확인하세요.")
     headers={"Authorization":"Bearer "+TOKEN,"X-Farm":"1"}
+    if route == "unit-rules":
+        headers["X-Unit-Rules"] = "2"
     try:
         r=requests.request("GET" if body is None else "POST", URL+"/api/"+route,
                            json=body,headers=headers,timeout=(3,6) if route=="unit-rules" else (6,35),allow_redirects=False)

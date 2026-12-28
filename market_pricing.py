@@ -251,6 +251,10 @@ def conversion_factors(display, expression, sale, errors=()):
     if relevant: raise ValueError('판매 단위 환산 규칙 확인: '+ '; '.join(relevant))
     expr=(expression or {}).get(display,{})
     sales=(sale or {}).get(display,{})
+    if hasattr(sales, "ratios"):
+        return sales.ratios
+    if getattr(sales, "relative", False):
+        return sales
     if len(expr)>1: raise ValueError('최종 재고 단위를 하나만 설정하세요: '+display)
     if any(u in sales and dec(sales[u])!=dec(v) for u,v in expr.items()): raise ValueError('판매 환산과 합계 표현 기준 중량 충돌: '+display)
     out={u:dec(v) for u,v in {**expr,**sales}.items()}
@@ -274,7 +278,11 @@ def select_reference(candidates, target, rule, factors=None, method='proportiona
     if target is None: target=next(iter(units)) if len(units)==1 else 'g'
     choices=[]
     for c,u,n,ranged in parsed:
-        if u==target: comparable=n
+        if getattr(factors, "relative", False):
+            if u not in factors or target not in factors:
+                raise ValueError("개수와 중량은 별도의 환산 규칙이 필요합니다. "+c['title'])
+            comparable=n*factors[u]/factors[target]
+        elif u==target: comparable=n
         elif target=='g' and u in factors: comparable=n*factors[u]
         else:
             known=legacy_weight(rule,c)
@@ -323,7 +331,7 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
                 if matched:
                     try:
                         factors=conversion_factors(display,expression,sale,conversion_errors)
-                        target='g' if unit!='g' and unit in factors else unit
+                        target='g' if not getattr(factors, "relative", False) and unit!='g' and unit in factors else unit
                         _,c,_,_,_=select_reference(by_name[norm(display)],target,None,factors,'proportional')
                         row['stock_reference_id']=c['product']
                     except (ValueError,ArithmeticError,TypeError,KeyError): pass
@@ -334,7 +342,7 @@ def calculate(rows,normal,parents,pricing,matcher,catalog=None, *, expression=No
                 factors={} if explicit else conversion_factors(display,expression,sale,conversion_errors)
                 target=None if explicit else unit
                 effective_qty=qty
-                if not explicit and unit!='g' and unit in factors:
+                if not explicit and not getattr(factors, "relative", False) and unit!='g' and unit in factors:
                     target='g'; effective_qty=qty*factors[unit]
                 n,c,base_unit,base_qty,_=select_reference(by_name[norm(display)],target,rule,factors,method)
                 price=dec(c['price'])
